@@ -9,8 +9,8 @@
 //! (M1 read-path tests) is what actually confirms this scheme against
 //! real git rather than trusting the description.
 
+use crate::object_format::ObjectFormat;
 use flate2::read::ZlibDecoder;
-use sha1::{Digest, Sha1};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -105,7 +105,7 @@ fn decode_entry_header(data: &[u8], offset: usize) -> EntryHeader {
 pub enum BaseRef {
     None,
     Offset(u64),
-    Oid([u8; 20]),
+    Oid(Vec<u8>),
 }
 
 pub(crate) fn decode_ofs_delta_offset(data: &[u8], offset: usize) -> (u64, usize) {
@@ -166,23 +166,31 @@ pub struct RawEntry {
     pub base: BaseRef,
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+pub fn compute_oid(kind: u8, content: &[u8]) -> String {
+    compute_oid_with_format(kind, content, ObjectFormat::Sha1)
 }
 
-pub fn compute_oid(kind: u8, content: &[u8]) -> String {
-    let mut hasher = Sha1::new();
+pub fn compute_oid_with_format(kind: u8, content: &[u8], format: ObjectFormat) -> String {
+    let mut hasher = format.hasher();
     hasher.update(type_name(kind).as_bytes());
     hasher.update(b" ");
     hasher.update(content.len().to_string().as_bytes());
     hasher.update(b"\0");
     hasher.update(content);
-    hex(&hasher.finalize())
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Read and inflate the object entry at `offset` in `pack_data`. Does
 /// not resolve deltas - see module doc on `RawEntry::content`.
 pub fn read_raw_entry(pack_data: &[u8], offset: u64) -> RawEntry {
+    read_raw_entry_with_format(pack_data, offset, ObjectFormat::Sha1)
+}
+
+pub fn read_raw_entry_with_format(pack_data: &[u8], offset: u64, format: ObjectFormat) -> RawEntry {
     let header = decode_entry_header(pack_data, offset as usize);
 
     let (base, zlib_start) = match header.kind {
@@ -192,9 +200,9 @@ pub fn read_raw_entry(pack_data: &[u8], offset: u64) -> RawEntry {
             (BaseRef::Offset(base_offset), next_pos)
         }
         OBJ_REF_DELTA => {
-            let mut oid = [0u8; 20];
-            oid.copy_from_slice(&pack_data[header.body_start..header.body_start + 20]);
-            (BaseRef::Oid(oid), header.body_start + 20)
+            let end = header.body_start + format.byte_len();
+            let oid = pack_data[header.body_start..end].to_vec();
+            (BaseRef::Oid(oid), end)
         }
         _ => (BaseRef::None, header.body_start),
     };

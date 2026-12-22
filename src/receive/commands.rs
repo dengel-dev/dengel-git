@@ -22,7 +22,8 @@
 //! trust boundary G3 only modeled).
 
 use super::ReceiveError;
-use crate::refvalidate::{valid_oid, valid_wire_refname};
+use crate::refvalidate::{valid_oid_with_format, valid_wire_refname};
+use rustgit::object_format::ObjectFormat;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct RefUpdate {
@@ -64,6 +65,13 @@ fn strip_trailing_lf(line: &[u8]) -> &[u8] {
 /// callers must never let a partially-validated command list reach the
 /// ref store.
 pub fn parse(lines: &[Vec<u8>]) -> Result<(Vec<RefUpdate>, String), ReceiveError> {
+    parse_with_format(lines, ObjectFormat::Sha1)
+}
+
+pub fn parse_with_format(
+    lines: &[Vec<u8>],
+    format: ObjectFormat,
+) -> Result<(Vec<RefUpdate>, String), ReceiveError> {
     if lines.is_empty() {
         return Ok((Vec::new(), String::new()));
     }
@@ -102,13 +110,13 @@ pub fn parse(lines: &[Vec<u8>]) -> Result<(Vec<RefUpdate>, String), ReceiveError
             .next()
             .ok_or_else(|| malformed(format!("missing refname field: {:?}", text)))?;
 
-        if !valid_oid(old) {
+        if !valid_oid_with_format(old, format) {
             return Err(malformed(format!(
                 "old-id is not a well-formed oid: {:?}",
                 old
             )));
         }
-        if !valid_oid(new) {
+        if !valid_oid_with_format(new, format) {
             return Err(malformed(format!(
                 "new-id is not a well-formed oid: {:?}",
                 new

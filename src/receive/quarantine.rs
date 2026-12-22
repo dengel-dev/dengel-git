@@ -166,9 +166,15 @@ impl Quarantine {
         pack_bytes: &[u8],
         idx_bytes: &[u8],
     ) -> Result<PreparedPack, ReceiveError> {
+        let repo = self
+            .dir
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| io::Error::other("invalid quarantine path"))?;
+        let format = rustgit::object_format::ObjectFormat::from_git_dir(repo)?;
         let trailer = pack_bytes
             .len()
-            .checked_sub(20)
+            .checked_sub(format.byte_len())
             .ok_or_else(|| ReceiveError::Malformed {
                 what: "pack file",
                 detail: "too short to contain a trailer checksum".into(),

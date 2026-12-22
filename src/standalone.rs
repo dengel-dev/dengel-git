@@ -75,6 +75,7 @@ fn insert_repo(
             path.display()
         )));
     }
+    rustgit::object_format::ObjectFormat::from_git_dir(&path)?;
     if let Some(existing) = repos.insert(key.clone(), path.clone()) {
         return Err(invalid(format!(
             "repository address {key} collides: {} and {}",

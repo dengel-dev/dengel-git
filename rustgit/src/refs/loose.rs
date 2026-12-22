@@ -7,6 +7,7 @@
 //! file that stores a string that begins with `ref: refs/`", e.g.
 //! `ref: refs/heads/main\n`.
 
+use crate::object_format::ObjectFormat;
 use std::path::{Path, PathBuf};
 
 pub const ZERO_OID: &str = "0000000000000000000000000000000000000000";
@@ -49,5 +50,10 @@ pub fn format_ref_content(value: &LooseRefValue) -> Vec<u8> {
 }
 
 pub fn is_valid_oid_syntax(s: &str) -> bool {
-    s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit())
+    is_valid_oid_syntax_with_format(s, ObjectFormat::Sha1)
+}
+
+/// Validate an object ID against the repository hash format.
+pub fn is_valid_oid_syntax_with_format(s: &str, format: ObjectFormat) -> bool {
+    format.valid_oid(s)
 }

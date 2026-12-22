@@ -31,8 +31,15 @@ fn make_scratch_base_repo(name: &str) -> PathBuf {
     std::fs::create_dir_all(&dir).expect("failed to create scratch base repo dir");
     let init = Command::new("git")
         .current_dir(&dir)
-        .arg("init")
+        .args([
+            "-c",
+            "init.defaultRefFormat=files",
+            "-c",
+            "init.defaultRefStorageFormat=files",
+            "init",
+        ])
         .arg("-q")
+        .arg("--object-format=sha1")
         .output()
         .expect("git init failed");
     assert!(
@@ -94,7 +101,7 @@ fn make_scratch_base_repo(name: &str) -> PathBuf {
 fn harness_parses_verify_pack_output() {
     let fixture = small_repo();
     let repo = fixture.path();
-    let idx = find_single_pack_idx(&repo);
+    let idx = find_single_pack_idx(repo);
     let result = verify_pack(&idx);
 
     assert!(result.ok, "git verify-pack reported failure: {:?}", result);
@@ -113,7 +120,7 @@ fn harness_parses_verify_pack_output() {
         );
 
         // Cross-check against a second, independent oracle call.
-        let cat_type = cat_file_type(&repo, &obj.oid);
+        let cat_type = cat_file_type(repo, &obj.oid);
         assert_eq!(
             cat_type, obj.kind,
             "verify-pack and cat-file disagree on type for {}",
@@ -129,7 +136,7 @@ fn harness_parses_verify_pack_output() {
 fn harness_cat_file_content_matches_expectations() {
     let fixture = small_repo();
     let repo = fixture.path();
-    let idx = find_single_pack_idx(&repo);
+    let idx = find_single_pack_idx(repo);
     let result = verify_pack(&idx);
 
     let root = git(repo, &["rev-list", "--max-parents=0", "HEAD"]);
@@ -385,6 +392,7 @@ fn m2_codec_matches_oracle_ref_delta_only() {
 ///     (validates the idx writer, not just the pack writer)
 ///   - the object set git reports matches what we intended to write:
 ///     same oids, same types, same content (batched against cat-file).
+///
 /// Byte-identical output to git is explicitly not the goal per
 /// SPIKE.md - only semantic agreement.
 fn assert_m3_write_path(repo: &std::path::Path, pack_name: &str, label: &str) {
@@ -475,8 +483,15 @@ fn assert_m3_write_path(repo: &std::path::Path, pack_name: &str, label: &str) {
     std::fs::create_dir_all(scratch_repo.join(".git/objects/pack")).expect("mkdir scratch repo");
     let init = Command::new("git")
         .current_dir(&scratch_repo)
-        .arg("init")
+        .args([
+            "-c",
+            "init.defaultRefFormat=files",
+            "-c",
+            "init.defaultRefStorageFormat=files",
+            "init",
+        ])
         .arg("-q")
+        .arg("--object-format=sha1")
         .output()
         .expect("failed to init scratch repo");
     assert!(
@@ -928,7 +943,7 @@ fn assert_m5_thin_pack(repo: &std::path::Path, pack_name: &str, label: &str) {
     // Now the base repo should be able to serve the new object via
     // ordinary cat-file, proving --fix-thin actually completed the
     // pack into a standalone, correct one.
-    let via_git = cat_file_batch_content(repo, &[new_oid.clone()]);
+    let via_git = cat_file_batch_content(repo, std::slice::from_ref(&new_oid));
     assert_eq!(
         &via_git[&new_oid], &new_content,
         "[{}] after --fix-thin, git cat-file did not return the intended content for the new object",

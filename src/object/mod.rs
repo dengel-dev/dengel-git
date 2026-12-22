@@ -42,6 +42,24 @@ impl Kind {
     }
 }
 
+/// An incremental object hash usable as a streaming I/O sink.
+pub(crate) struct HashWriter(pub(crate) rustgit::object_format::ObjectHasher);
+
+impl std::io::Write for HashWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn hash_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Errors, never panics: this module sits on the untrusted side of the
 /// trust boundary once G4 feeds it bytes from the wire.
 #[derive(Debug)]
@@ -116,6 +134,7 @@ pub fn kind_from_objcode(code: u8) -> Option<Kind> {
 /// stricter than rustgit's `refs::loose::is_valid_oid_syntax` (which
 /// accepts uppercase hex too) - fine for a ref file that only ever gets
 /// compared as text, not fine for something that feeds a `path.join`.
+#[cfg(test)]
 pub(crate) fn is_lower_hex40(s: &str) -> bool {
     s.len() == 40
         && s.bytes()
@@ -125,14 +144,18 @@ pub(crate) fn is_lower_hex40(s: &str) -> bool {
 /// Parses a header line of the form `<prefix><40-lowercase-hex>` with no
 /// trailing bytes. Used by commit::refs and tag::refs for their oid
 /// header lines ("tree ", "parent ", "object ").
+#[cfg(test)]
 pub(crate) fn parse_oid_line(line: &[u8], prefix: &[u8]) -> Option<String> {
-    let rest = line.strip_prefix(prefix)?;
-    let s = std::str::from_utf8(rest).ok()?;
-    if is_lower_hex40(s) {
-        Some(s.to_string())
-    } else {
-        None
-    }
+    parse_oid_line_with_format(line, prefix, rustgit::object_format::ObjectFormat::Sha1)
+}
+
+pub(crate) fn parse_oid_line_with_format(
+    line: &[u8],
+    prefix: &[u8],
+    format: rustgit::object_format::ObjectFormat,
+) -> Option<String> {
+    let s = std::str::from_utf8(line.strip_prefix(prefix)?).ok()?;
+    format.valid_oid(s).then(|| s.to_string())
 }
 
 #[cfg(test)]

@@ -48,17 +48,24 @@
 //!     the rule here is still exactly "advertise what is actually
 //!     implemented, no more."
 
+use rustgit::object_format::ObjectFormat;
 use rustgit::protocol::pktline;
 
 /// The pkt-line encoded advertisement: version 2, agent, ls-refs, fetch,
 /// object-format=sha1. Mandatory-four scope (NMA-1405 stays Slice 3).
 pub fn capability_advertisement() -> Vec<u8> {
+    capability_advertisement_with_format(ObjectFormat::Sha1)
+}
+
+pub fn capability_advertisement_with_format(format: ObjectFormat) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&pktline::encode_data(b"version 2\n"));
     out.extend_from_slice(&pktline::encode_data(b"agent=dengel-git/0.1.0\n"));
     out.extend_from_slice(&pktline::encode_data(b"ls-refs\n"));
     out.extend_from_slice(&pktline::encode_data(b"fetch=shallow filter\n"));
-    out.extend_from_slice(&pktline::encode_data(b"object-format=sha1\n"));
+    out.extend_from_slice(&pktline::encode_data(
+        format!("object-format={}\n", format.name()).as_bytes(),
+    ));
     out.extend_from_slice(&pktline::encode_flush());
     out
 }
@@ -80,6 +87,12 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn advertises_sha256_when_selected() {
+        let lines = read_all(&capability_advertisement_with_format(ObjectFormat::Sha256));
+        assert!(lines.contains(&PktLine::Data(b"object-format=sha256\n".to_vec())));
     }
 
     #[test]

@@ -137,6 +137,10 @@ pub(crate) fn valid_wire_refname(name: &str) -> bool {
 /// "create's new-oid may not be zero") stays in
 /// `refs::transaction::execute_transaction`, which already implements
 /// it; this function only answers the syntax question.
+pub fn valid_oid_with_format(s: &str, format: rustgit::object_format::ObjectFormat) -> bool {
+    format.valid_oid(s)
+}
+
 pub fn valid_oid(s: &str) -> bool {
     s.len() == 40
         && s.bytes()
@@ -309,18 +313,26 @@ mod tests {
 /// by 40 hex; otherwise "<40-hex-oid> SP <refname>". Anything else is
 /// malformed.
 pub fn packed_refs_well_formed(content: &str) -> bool {
+    packed_refs_well_formed_with_format(content, rustgit::object_format::ObjectFormat::Sha1)
+}
+
+pub fn packed_refs_well_formed_with_format(
+    content: &str,
+    format: rustgit::object_format::ObjectFormat,
+) -> bool {
     for line in content.lines() {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if let Some(peel) = line.strip_prefix('^') {
-            if !valid_oid(peel) {
+            if !valid_oid_with_format(peel, format) {
                 return false;
             }
             continue;
         }
         match line.split_once(' ') {
-            Some((oid, refname)) if valid_oid(oid) && valid_refname(refname) => {}
+            Some((oid, refname))
+                if valid_oid_with_format(oid, format) && valid_refname(refname) => {}
             _ => return false,
         }
     }

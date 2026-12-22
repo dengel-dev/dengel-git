@@ -19,6 +19,7 @@
 //! default rule.
 
 use super::{advertise, fetch, ls_refs, ServeError};
+use rustgit::object_format::ObjectFormat;
 use rustgit::protocol::pktline::{self, PktLine};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -26,6 +27,7 @@ use std::path::Path;
 struct CommandRequest {
     command: String,
     args: Vec<String>,
+    capabilities: Vec<String>,
 }
 
 /// Serves one protocol v2 upload-pack session over arbitrary read/write
@@ -57,7 +59,8 @@ pub fn serve_upload_pack(
     // NOTES.md). Every write below is followed by a flush for the same
     // reason - a command response and an ERR pkt are exactly as
     // vulnerable to this as the advertisement is.
-    output.write_all(&advertise::capability_advertisement())?;
+    let format = ObjectFormat::from_git_dir(git_dir)?;
+    output.write_all(&advertise::capability_advertisement_with_format(format))?;
     output.flush()?;
 
     loop {
@@ -98,6 +101,24 @@ pub(crate) fn handle_one_command(git_dir: &Path, body: &[u8]) -> Result<Vec<u8>,
 }
 
 fn dispatch(git_dir: &Path, request: &CommandRequest) -> Result<Vec<u8>, ServeError> {
+    let format = ObjectFormat::from_git_dir(git_dir)?;
+    let mut negotiated = None;
+    for capability in &request.capabilities {
+        if let Some(name) = capability.strip_prefix("object-format=") {
+            if negotiated.replace(name).is_some() || name != format.name() {
+                return Err(ServeError::Malformed {
+                    what: "object format",
+                    detail: "incompatible or duplicate object-format".to_string(),
+                });
+            }
+        }
+    }
+    if negotiated.is_none() && format != ObjectFormat::Sha1 {
+        return Err(ServeError::Malformed {
+            what: "object format",
+            detail: "missing object-format for SHA-256 repository".to_string(),
+        });
+    }
     let _read = crate::receive::publication::read_guard(git_dir)?;
     match request.command.as_str() {
         "ls-refs" => ls_refs::respond(git_dir, &request.args),
@@ -148,9 +169,16 @@ fn read_command_request<R: Read>(input: &mut R) -> Result<Option<CommandRequest>
     // capability-list: zero or more data pkt-lines (we implement no
     // request-side capabilities to react to - agent, server-option -
     // so every one is read and discarded), terminated by delim-pkt.
+    let mut capabilities = Vec::new();
     loop {
         match pktline::read_pkt_line(input)? {
-            Some(PktLine::Data(_)) => continue,
+            Some(PktLine::Data(bytes)) => {
+                let text = String::from_utf8(bytes).map_err(|_| ServeError::Malformed {
+                    what: "command capability",
+                    detail: "not utf8".to_string(),
+                })?;
+                capabilities.push(text.trim_end_matches('\n').to_string());
+            }
             Some(PktLine::Delim) => break,
             None => {
                 return Err(ServeError::Malformed {
@@ -194,7 +222,11 @@ fn read_command_request<R: Read>(input: &mut R) -> Result<Option<CommandRequest>
         }
     }
 
-    Ok(Some(CommandRequest { command, args }))
+    Ok(Some(CommandRequest {
+        command,
+        args,
+        capabilities,
+    }))
 }
 
 #[cfg(test)]
@@ -223,6 +255,32 @@ mod tests {
         req.extend_from_slice(&pktline::encode_delim());
         req.extend_from_slice(&pktline::encode_flush());
         req
+    }
+
+    #[test]
+    fn sha256_session_rejects_missing_wrong_and_duplicate_format_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config"),
+            "[core]\nrepositoryformatversion=1\n[extensions]\nobjectformat=sha256\n",
+        )
+        .unwrap();
+        for names in [vec![], vec!["sha1"], vec!["sha256", "sha256"]] {
+            let mut request = pktline::encode_data(b"command=ls-refs\n");
+            for name in names {
+                request.extend_from_slice(&pktline::encode_data(
+                    format!("object-format={name}\n").as_bytes(),
+                ));
+            }
+            request.extend_from_slice(&pktline::encode_delim());
+            request.extend_from_slice(&pktline::encode_flush());
+            assert!(handle_one_command(dir.path(), &request).is_err());
+        }
+        let mut request = pktline::encode_data(b"command=ls-refs\n");
+        request.extend_from_slice(&pktline::encode_data(b"object-format=sha256\n"));
+        request.extend_from_slice(&pktline::encode_delim());
+        request.extend_from_slice(&pktline::encode_flush());
+        assert!(handle_one_command(dir.path(), &request).is_ok());
     }
 
     #[test]

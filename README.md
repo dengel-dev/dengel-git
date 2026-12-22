@@ -19,30 +19,30 @@ See [RustGit provenance](rustgit/README.md) for the imported revision.
 
 Use two terminals on the same machine. You need stable Rust with Cargo, a
 system linker (Xcode Command Line Tools on macOS or `build-essential` on
-Ubuntu), and Git 2.28 or later for `git init --initial-branch`. Cargo downloads
+Ubuntu), and Git 2.45 or later for the explicit init format options shown below. Cargo downloads
 the locked dependencies from crates.io on the first build.
 
 ### 1. Get the release and start the server
 
-Clone the v1.0.0 tag from Dengel, or download the source archive and its
-SHA-256 checksum from the [GitHub release](https://github.com/dengel-dev/dengel-git/releases/tag/v1.0.0).
+Clone the v1.1.0 tag from Dengel, or download the source archive and its
+SHA-256 checksum from the [GitHub release](https://github.com/dengel-dev/dengel-git/releases/tag/v1.1.0).
 If you use the archive, check it with
-`shasum -a 256 -c dengel-git-v1.0.0-source.tar.gz.sha256`, extract it, and run
+`shasum -a 256 -c dengel-git-v1.1.0-source.tar.gz.sha256`, extract it, and run
 the build commands from the directory containing `Cargo.toml`.
 
 In the first terminal, run:
 
 ```sh
-git clone --branch v1.0.0 https://git.dengel.dev/dengel/dengel-git.git
+git clone --branch v1.1.0 https://git.dengel.dev/dengel/dengel-git.git
 cd dengel-git
 cargo build --release --locked --bin dengel-git
 target/release/dengel-git --version
 mkdir -p repositories/example
-git init --bare --initial-branch=main repositories/example/demo.git
+git -c init.defaultRefFormat=files -c init.defaultRefStorageFormat=files init --bare --object-format=sha1 --initial-branch=main repositories/example/demo.git
 target/release/dengel-git serve-http --addr 127.0.0.1:8080 --root repositories
 ```
 
-The version command should print `dengel-git 1.0.0`. Leave the server running
+The version command should print `dengel-git 1.1.0`. Leave the server running
 on loopback. On this default configuration, local clients can read and write
 without credentials. Use a disposable repository for this exercise.
 
@@ -72,6 +72,24 @@ server with Ctrl-C when finished.
   restart the server if you initialized the bare repository after starting it.
 - If Git asks for credentials during the local exercise, check whether
   `DENGEL_GIT_TOKEN_FILE` or `DENGEL_GIT_TOKEN` is set in the server environment.
+
+## Repository object formats
+
+This source tree supports both SHA-1 and SHA-256 repositories using the
+files ref and object storage backends. SHA-256 support starts with v1.1.0.
+Select the repository format when creating a repository. For example:
+
+```sh
+git -c init.defaultRefFormat=files -c init.defaultRefStorageFormat=files init --bare --object-format=sha256 --initial-branch=main repositories/example/sha256.git
+```
+
+Stock Git clones negotiate the repository's hash algorithm, including for
+empty repositories. A client fetching or pushing from an existing repository
+must use the same object format. Existing SHA-1 repositories keep their object
+IDs and history. The server validates the repository configuration and refuses
+unsupported storage extensions, including server-side reftable. Clients may
+use their own supported ref storage format. Stop and restart the listener after
+provisioning a repository, as in the quickstart.
 
 ## Deploy with authentication and TLS
 
@@ -126,18 +144,19 @@ The conformance script also requires Bash and Python 3.
 
 ```sh
 cargo test --locked --workspace
-bash tests/git-conformance.sh local
+bash tests/git-conformance.sh local matrix
 ```
 
 The hosted fixture calls this script with a scoped candidate token. Both
 modes check stock Git clone, two-ref atomic push, fetch, exact refs and strict
-`git fsck`. The standalone mode also checks mixed-case addresses and tags.
+`git fsck`. The standalone matrix checks both object formats, mixed-case addresses, tags,
+and incompatible-format operations.
 The hosted mode verifies protection of the primary branch.
 
 ## Project links
 
-- [Canonical Dengel repository](https://dengel.dev/dengel/dengel-git)
+- [Canonical Dengel repository](https://git.dengel.dev/dengel/dengel-git)
 - [GitHub mirror and issue tracker](https://github.com/dengel-dev/dengel-git)
-- [v1.0.0 source archive and checksum](https://github.com/dengel-dev/dengel-git/releases/tag/v1.0.0)
+- [v1.1.0 source archive and checksum](https://github.com/dengel-dev/dengel-git/releases/tag/v1.1.0)
 - [Hosted Git quickstart](https://dengel.dev/docs/git)
 - [Dengel CLI](https://dengel.dev/docs/cli), the separate Apache-2.0 client for the hosted Gateway

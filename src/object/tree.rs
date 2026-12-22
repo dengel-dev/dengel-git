@@ -66,6 +66,14 @@ fn hex_decode20(s: &str) -> [u8; 20] {
 
 /// Parses tree content (the object body, without the "tree <len>\0" header).
 pub fn entries(content: &[u8]) -> Result<Vec<TreeEntry>, ObjectError> {
+    entries_with_format(content, rustgit::object_format::ObjectFormat::Sha1)
+}
+
+pub fn entries_with_format(
+    content: &[u8],
+    format: rustgit::object_format::ObjectFormat,
+) -> Result<Vec<TreeEntry>, ObjectError> {
+    let oid_len = format.byte_len();
     let mut out = Vec::new();
     let mut i = 0usize;
 
@@ -97,17 +105,17 @@ pub fn entries(content: &[u8]) -> Result<Vec<TreeEntry>, ObjectError> {
         let name = content[i..i + nul].to_vec();
         i += nul + 1;
 
-        if content.len() < i + 20 {
+        if content.len() < i + oid_len {
             return Err(ObjectError::Malformed {
                 what: "tree entry",
                 detail: format!(
-                    "truncated oid: {} bytes remaining, need 20",
+                    "truncated oid: {} bytes remaining, need {oid_len}",
                     content.len() - i
                 ),
             });
         }
-        let oid = hex_encode(&content[i..i + 20]);
-        i += 20;
+        let oid = hex_encode(&content[i..i + oid_len]);
+        i += oid_len;
 
         out.push(TreeEntry { mode, name, oid });
     }
@@ -126,6 +134,30 @@ pub fn serialize(entries: &[TreeEntry]) -> Vec<u8> {
         out.extend_from_slice(&hex_decode20(&e.oid));
     }
     out
+}
+
+/// Serialize entries with strict object ID validation for the selected format.
+pub fn serialize_with_format(
+    entries: &[TreeEntry],
+    format: rustgit::object_format::ObjectFormat,
+) -> Result<Vec<u8>, ObjectError> {
+    let mut out = Vec::new();
+    for entry in entries {
+        if !format.valid_oid(&entry.oid) {
+            return Err(super::malformed(
+                "tree entry",
+                "invalid oid for object format",
+            ));
+        }
+        out.extend_from_slice(&entry.mode);
+        out.push(b' ');
+        out.extend_from_slice(&entry.name);
+        out.push(0);
+        for pair in entry.oid.as_bytes().as_chunks::<2>().0 {
+            out.push((hex_nibble(pair[0]) << 4) | hex_nibble(pair[1]));
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

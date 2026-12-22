@@ -33,6 +33,8 @@ pub(crate) struct Entry {
     pub kind: u8,
     pub content: Vec<u8>,
     pub base: BaseRef,
+    /// Hash of a streamed blob whose content was discarded.
+    pub discarded_oid: Option<String>,
 }
 
 fn malformed(detail: String) -> StoreError {
@@ -59,11 +61,28 @@ impl Read for At<'_> {
 
 /// Read and inflate the entry at `offset`. Deltas are not applied.
 /// `max_size` bounds the declared inflated size.
+#[cfg(test)]
 pub(crate) fn read_entry(
     file: &File,
     offset: u64,
     max_size: usize,
     discard_blob: bool,
+) -> Result<Entry, StoreError> {
+    read_entry_with_format(
+        file,
+        offset,
+        max_size,
+        discard_blob,
+        rustgit::object_format::ObjectFormat::Sha1,
+    )
+}
+
+pub(crate) fn read_entry_with_format(
+    file: &File,
+    offset: u64,
+    max_size: usize,
+    discard_blob: bool,
+    format: rustgit::object_format::ObjectFormat,
 ) -> Result<Entry, StoreError> {
     let mut head = [0u8; HEADER_PROBE];
     let mut got = 0;
@@ -119,14 +138,13 @@ pub(crate) fn read_entry(
             BaseRef::Offset(base)
         }
         OBJ_REF_DELTA => {
-            let mut oid = [0u8; 20];
-            let end = i + 20;
+            let end = i + format.byte_len();
             if head.len() < end {
                 return Err(malformed(format!(
                     "ref-delta base id truncated at {offset}"
                 )));
             }
-            oid.copy_from_slice(&head[i..end]);
+            let oid = head[i..end].to_vec();
             i = end;
             BaseRef::Oid(oid)
         }
@@ -146,8 +164,12 @@ pub(crate) fn read_entry(
     let mut decoder = ZlibDecoder::new(reader).take(size + 1);
     let discard = discard_blob && kind == rustgit::pack::pack::OBJ_BLOB;
     let mut content = Vec::new();
+    let mut hash = crate::object::HashWriter(format.hasher());
+    if discard {
+        hash.0.update(format!("blob {size}\0").as_bytes());
+    }
     let inflated = if discard {
-        std::io::copy(&mut decoder, &mut std::io::sink())
+        std::io::copy(&mut decoder, &mut hash)
     } else {
         decoder.read_to_end(&mut content).map(|count| count as u64)
     }
@@ -161,6 +183,7 @@ pub(crate) fn read_entry(
         kind,
         content,
         base,
+        discarded_oid: discard.then(|| crate::object::hash_hex(&hash.0.finalize())),
     })
 }
 
@@ -193,7 +216,18 @@ mod tests {
         for ofs in [true, false] {
             let tmp = tempfile::tempdir().unwrap();
             let w = tmp.path();
-            git(w, &["init", "-q"]);
+            git(
+                w,
+                &[
+                    "-c",
+                    "init.defaultRefFormat=files",
+                    "-c",
+                    "init.defaultRefStorageFormat=files",
+                    "init",
+                    "-q",
+                    "--object-format=sha1",
+                ],
+            );
             let mut text = String::new();
             for i in 0..60 {
                 text.push_str(&format!("line {i} {}\n", "x".repeat(i % 7)));

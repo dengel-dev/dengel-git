@@ -18,6 +18,7 @@
 
 use super::ReceiveError;
 use crate::object::{commit, tag, tree, Kind};
+use rustgit::object_format::ObjectFormat;
 use std::collections::{HashMap, VecDeque};
 
 /// Verify an in-memory staged object map, as used by stack uploads.
@@ -32,10 +33,33 @@ pub fn verify_closure(
     })
 }
 
+/// Verify an in-memory staged object map using the repository's native format.
+#[allow(clippy::type_complexity, reason = "matches the object store")]
+pub fn verify_closure_with_format(
+    tips: &[String],
+    quarantined: &HashMap<String, (Kind, Vec<u8>)>,
+    store_has: &dyn Fn(&str) -> Option<(Kind, Vec<u8>)>,
+    format: ObjectFormat,
+) -> Result<(), ReceiveError> {
+    walk_with_format(
+        tips.iter().map(|tip| (tip.as_str(), None)),
+        |oid| Ok(quarantined.get(oid).cloned().or_else(|| store_has(oid))),
+        format,
+    )
+}
+
 /// Walk each tip through a lookup that checks quarantine before storage.
 pub(super) fn walk<'a>(
     tips: impl IntoIterator<Item = (&'a str, Option<Kind>)>,
     lookup: impl Fn(&str) -> Result<Option<(Kind, Vec<u8>)>, ReceiveError>,
+) -> Result<(), ReceiveError> {
+    walk_with_format(tips, lookup, ObjectFormat::Sha1)
+}
+
+pub(super) fn walk_with_format<'a>(
+    tips: impl IntoIterator<Item = (&'a str, Option<Kind>)>,
+    lookup: impl Fn(&str) -> Result<Option<(Kind, Vec<u8>)>, ReceiveError>,
+    format: ObjectFormat,
 ) -> Result<(), ReceiveError> {
     let mut visited = HashMap::new();
 
@@ -59,9 +83,11 @@ pub(super) fn walk<'a>(
 
             match kind {
                 Kind::Commit => {
-                    let refs = commit::refs(&content).map_err(|e| ReceiveError::Malformed {
-                        what: "commit",
-                        detail: e.to_string(),
+                    let refs = commit::refs_with_format(&content, format).map_err(|e| {
+                        ReceiveError::Malformed {
+                            what: "commit",
+                            detail: e.to_string(),
+                        }
                     })?;
                     queue.push_back((refs.tree, Some(Kind::Tree)));
                     for parent in refs.parents {
@@ -69,9 +95,11 @@ pub(super) fn walk<'a>(
                     }
                 }
                 Kind::Tree => {
-                    let entries = tree::entries(&content).map_err(|e| ReceiveError::Malformed {
-                        what: "tree",
-                        detail: e.to_string(),
+                    let entries = tree::entries_with_format(&content, format).map_err(|e| {
+                        ReceiveError::Malformed {
+                            what: "tree",
+                            detail: e.to_string(),
+                        }
                     })?;
                     for entry in entries {
                         // Gitlink (submodule): the oid names a commit in
@@ -96,9 +124,11 @@ pub(super) fn walk<'a>(
                     }
                 }
                 Kind::Tag => {
-                    let refs = tag::refs(&content).map_err(|e| ReceiveError::Malformed {
-                        what: "tag",
-                        detail: e.to_string(),
+                    let refs = tag::refs_with_format(&content, format).map_err(|e| {
+                        ReceiveError::Malformed {
+                            what: "tag",
+                            detail: e.to_string(),
+                        }
                     })?;
                     queue.push_back((refs.object, Some(refs.kind)));
                 }

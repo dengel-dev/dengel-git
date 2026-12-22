@@ -16,14 +16,14 @@
 //! parity - see write_pack_with_deltas's doc comment for the
 //! (arbitrary, undisguised) choices made here.
 
+use crate::object_format::ObjectFormat;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use sha1::{Digest, Sha1};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 
 use super::diff;
-use super::pack::{compute_oid, encode_ofs_delta_offset, OBJ_OFS_DELTA, OBJ_REF_DELTA};
+use super::pack::{compute_oid_with_format, encode_ofs_delta_offset, OBJ_OFS_DELTA, OBJ_REF_DELTA};
 
 /// An object to be written: its type constant (OBJ_COMMIT etc, from
 /// pack.rs) and raw content.
@@ -64,12 +64,12 @@ fn zlib_compress(data: &[u8]) -> Vec<u8> {
     encoder.finish().expect("zlib finish failed")
 }
 
-fn hex_to_bytes(hex: &str) -> [u8; 20] {
-    let mut out = [0u8; 20];
-    for i in 0..20 {
-        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("bad hex oid");
-    }
-    out
+fn hex_to_bytes(hex: &str, format: ObjectFormat) -> Vec<u8> {
+    assert!(format.valid_oid(hex), "invalid object id");
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("valid oid"))
+        .collect()
 }
 
 pub struct WrittenPack {
@@ -93,8 +93,9 @@ fn finish(
     mut pack: Vec<u8>,
     mut written: Vec<WrittenEntry>,
     delta_object_count: usize,
+    format: ObjectFormat,
 ) -> WrittenPack {
-    let pack_checksum: [u8; 20] = Sha1::digest(&pack).into();
+    let pack_checksum = format.digest(&pack);
     pack.extend_from_slice(&pack_checksum);
 
     written.sort_by(|a, b| a.oid.cmp(&b.oid));
@@ -115,7 +116,7 @@ fn finish(
     }
 
     for w in &written {
-        idx.extend_from_slice(&hex_to_bytes(&w.oid));
+        idx.extend_from_slice(&hex_to_bytes(&w.oid, format));
     }
     for w in &written {
         idx.extend_from_slice(&w.crc32.to_be_bytes());
@@ -134,7 +135,7 @@ fn finish(
     }
 
     idx.extend_from_slice(&pack_checksum);
-    let idx_checksum: [u8; 20] = Sha1::digest(&idx).into();
+    let idx_checksum = format.digest(&idx);
     idx.extend_from_slice(&idx_checksum);
 
     let full_object_count = written.len() - delta_object_count;
@@ -151,6 +152,10 @@ fn finish(
 /// order given; the idx's own tables are sorted by oid as the format
 /// requires regardless of write order.
 pub fn write_pack(objects: &[WriteObject]) -> WrittenPack {
+    write_pack_with_format(objects, ObjectFormat::Sha1)
+}
+
+pub fn write_pack_with_format(objects: &[WriteObject], format: ObjectFormat) -> WrittenPack {
     let mut pack = Vec::new();
     pack.extend_from_slice(b"PACK");
     pack.extend_from_slice(&2u32.to_be_bytes());
@@ -168,11 +173,11 @@ pub fn write_pack(objects: &[WriteObject]) -> WrittenPack {
         pack.extend_from_slice(&compressed);
 
         let crc32 = crc32fast::hash(&pack[entry_start..]);
-        let oid = compute_oid(obj.kind, &obj.content);
+        let oid = compute_oid_with_format(obj.kind, &obj.content, format);
         written.push(WrittenEntry { oid, offset, crc32 });
     }
 
-    finish(pack, written, 0)
+    finish(pack, written, 0, format)
 }
 
 /// Arbitrary tuning constants for M4's delta search - NOT reverse-
@@ -211,6 +216,13 @@ const MAX_DELTA_CANDIDATE_SIZE: usize = 64 * 1024;
 /// fidelity. pack-heuristics.adoc's basename/path clustering is not
 /// implemented at all - WriteObject carries no path, out of scope.
 pub fn write_pack_with_deltas(objects: &[WriteObject]) -> WrittenPack {
+    write_pack_with_deltas_with_format(objects, ObjectFormat::Sha1)
+}
+
+pub fn write_pack_with_deltas_with_format(
+    objects: &[WriteObject],
+    format: ObjectFormat,
+) -> WrittenPack {
     let mut order: Vec<usize> = (0..objects.len()).collect();
     order.sort_by(|&a, &b| {
         objects[a]
@@ -292,7 +304,7 @@ pub fn write_pack_with_deltas(objects: &[WriteObject]) -> WrittenPack {
         }
 
         let crc32 = crc32fast::hash(&pack[entry_start..]);
-        let oid = compute_oid(obj.kind, &obj.content);
+        let oid = compute_oid_with_format(obj.kind, &obj.content, format);
         written.push(WrittenEntry { oid, offset, crc32 });
 
         if obj.content.len() <= MAX_DELTA_CANDIDATE_SIZE {
@@ -327,7 +339,7 @@ pub fn write_pack_with_deltas(objects: &[WriteObject]) -> WrittenPack {
         }
     }
 
-    finish(pack, written, delta_count)
+    finish(pack, written, delta_count, format)
 }
 
 /// M5: write a THIN pack - `objects` are written as usual, but may be
@@ -343,6 +355,14 @@ pub fn write_pack_with_deltas(objects: &[WriteObject]) -> WrittenPack {
 pub fn write_thin_pack(
     objects: &[WriteObject],
     external_bases: &HashMap<String, Vec<u8>>,
+) -> WrittenPack {
+    write_thin_pack_with_format(objects, external_bases, ObjectFormat::Sha1)
+}
+
+pub fn write_thin_pack_with_format(
+    objects: &[WriteObject],
+    external_bases: &HashMap<String, Vec<u8>>,
+    format: ObjectFormat,
 ) -> WrittenPack {
     let ext_indices: Vec<(&String, diff::BaseIndex)> = external_bases
         .iter()
@@ -378,7 +398,7 @@ pub fn write_thin_pack(
         if let Some((base_oid, delta_bytes)) = &best {
             let header = encode_entry_header(OBJ_REF_DELTA, delta_bytes.len() as u64);
             pack.extend_from_slice(&header);
-            pack.extend_from_slice(&hex_to_bytes(base_oid));
+            pack.extend_from_slice(&hex_to_bytes(base_oid, format));
             let compressed = zlib_compress(delta_bytes);
             pack.extend_from_slice(&compressed);
             delta_count += 1;
@@ -390,9 +410,69 @@ pub fn write_thin_pack(
         }
 
         let crc32 = crc32fast::hash(&pack[entry_start..]);
-        let oid = compute_oid(obj.kind, &obj.content);
+        let oid = compute_oid_with_format(obj.kind, &obj.content, format);
         written.push(WrittenEntry { oid, offset, crc32 });
     }
 
-    finish(pack, written, delta_count)
+    finish(pack, written, delta_count, format)
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn stock_git_accepts_both_formats() {
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path().join("repo.git");
+            let status = Command::new("git")
+                .args([
+                    "-c",
+                    "init.defaultRefFormat=files",
+                    "-c",
+                    "init.defaultRefStorageFormat=files",
+                    "init",
+                    "--bare",
+                    "--object-format",
+                    format.name(),
+                ])
+                .arg(&repo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let objects = vec![
+                WriteObject {
+                    kind: super::super::pack::OBJ_BLOB,
+                    content: b"first object".to_vec(),
+                },
+                WriteObject {
+                    kind: super::super::pack::OBJ_BLOB,
+                    content: b"second object".to_vec(),
+                },
+            ];
+            let result = write_pack_with_deltas_with_format(&objects, format);
+            let pack = dir.path().join("sample.pack");
+            let idx = dir.path().join("sample.idx");
+            std::fs::write(&pack, &result.pack_bytes).unwrap();
+            std::fs::write(&idx, &result.idx_bytes).unwrap();
+            let status = Command::new("git")
+                .arg("--git-dir")
+                .arg(&repo)
+                .args(["index-pack", "--verify"])
+                .arg(&pack)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let read = super::super::read_all_with_format(&idx, &pack, format);
+            assert_eq!(read.len(), objects.len());
+            for object in &objects {
+                let oid = compute_oid_with_format(object.kind, &object.content, format);
+                assert!(read
+                    .iter()
+                    .any(|entry| entry.oid == oid && entry.content == object.content));
+            }
+        }
+    }
 }

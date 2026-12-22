@@ -35,6 +35,10 @@ pub fn small_repo() -> tempfile::TempDir {
     git(
         repo,
         &[
+            "-c",
+            "init.defaultRefFormat=files",
+            "-c",
+            "init.defaultRefStorageFormat=files",
             "init",
             "-q",
             "--object-format=sha1",

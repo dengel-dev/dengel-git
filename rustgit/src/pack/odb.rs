@@ -17,6 +17,7 @@
 //! Documentation/), applied here to a second location (reading loose
 //! files, not just hashing content to produce an oid).
 
+use crate::object_format::ObjectFormat;
 use flate2::read::ZlibDecoder;
 use std::io::Read;
 use std::path::Path;
@@ -68,6 +69,10 @@ pub fn resolve_oid_in_repo(repo_dir: &Path, oid: &str) -> Option<(u8, Vec<u8>)> 
 /// chains within that pack using the same logic as pack::read_all).
 /// Returns None if not found anywhere.
 pub fn resolve_oid_in_git_dir(git_dir: &Path, oid: &str) -> Option<(u8, Vec<u8>)> {
+    let format = ObjectFormat::from_git_dir(git_dir).ok()?;
+    if !format.valid_oid(oid) {
+        return None;
+    }
     if let Some(found) = read_loose_object(git_dir, oid) {
         return Some(found);
     }
@@ -77,7 +82,7 @@ pub fn resolve_oid_in_git_dir(git_dir: &Path, oid: &str) -> Option<(u8, Vec<u8>)
     for entry in entries.filter_map(|e| e.ok()) {
         let path = entry.path();
         if path.extension().map(|e| e == "idx").unwrap_or(false) {
-            let parsed_idx = idx::parse(&path).ok()?;
+            let parsed_idx = idx::parse_with_format(&path, format).ok()?;
             if let Some(entry) = parsed_idx.entries.iter().find(|e| e.oid == oid) {
                 let pack_path = path.with_extension("pack");
                 let pack_data = pack::read_pack_file(&pack_path).ok()?;
@@ -86,7 +91,7 @@ pub fn resolve_oid_in_git_dir(git_dir: &Path, oid: &str) -> Option<(u8, Vec<u8>)
                     .iter()
                     .map(|e| (e.oid.as_str(), e.offset))
                     .collect();
-                return Some(resolve_at(&pack_data, &oid_to_offset, entry.offset));
+                return Some(resolve_at(&pack_data, &oid_to_offset, entry.offset, format));
             }
         }
     }
@@ -102,12 +107,14 @@ fn resolve_at(
     pack_data: &[u8],
     oid_to_offset: &std::collections::HashMap<&str, u64>,
     offset: u64,
+    format: ObjectFormat,
 ) -> (u8, Vec<u8>) {
-    let raw = pack::read_raw_entry(pack_data, offset);
+    let raw = pack::read_raw_entry_with_format(pack_data, offset, format);
     match raw.base {
         pack::BaseRef::None => (raw.kind, raw.content),
         pack::BaseRef::Offset(base_offset) => {
-            let (base_kind, base_content) = resolve_at(pack_data, oid_to_offset, base_offset);
+            let (base_kind, base_content) =
+                resolve_at(pack_data, oid_to_offset, base_offset, format);
             (
                 base_kind,
                 super::delta::apply_delta(&base_content, &raw.content),
@@ -118,7 +125,8 @@ fn resolve_at(
             let base_offset = *oid_to_offset.get(base_oid.as_str()).unwrap_or_else(|| {
                 panic!("nested ref-delta base {} not found in base pack", base_oid)
             });
-            let (base_kind, base_content) = resolve_at(pack_data, oid_to_offset, base_offset);
+            let (base_kind, base_content) =
+                resolve_at(pack_data, oid_to_offset, base_offset, format);
             (
                 base_kind,
                 super::delta::apply_delta(&base_content, &raw.content),

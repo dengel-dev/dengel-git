@@ -27,6 +27,7 @@
 use super::{walk, ServeError};
 use crate::object::{tag, Kind};
 use crate::objectstore::ObjectStore;
+use rustgit::object_format::ObjectFormat;
 use rustgit::protocol::pktline;
 use rustgit::refs::loose as rloose;
 use rustgit::refs::packed as rpacked;
@@ -199,10 +200,19 @@ fn resolve_final_oid(
     refs: &BTreeMap<String, rloose::LooseRefValue>,
     value: &rloose::LooseRefValue,
 ) -> Result<Option<String>, ServeError> {
+    let format = ObjectFormat::from_git_dir(git_dir)?;
     let mut current = value.clone();
     for _ in 0..10 {
         match current {
-            rloose::LooseRefValue::Oid(oid) => return Ok(Some(oid)),
+            rloose::LooseRefValue::Oid(oid) => {
+                if !format.valid_oid(&oid) {
+                    return Err(ServeError::Malformed {
+                        what: "ref",
+                        detail: "invalid object id for repository format".to_string(),
+                    });
+                }
+                return Ok(Some(oid));
+            }
             rloose::LooseRefValue::Symref(target) => match refs.get(&target) {
                 Some(v) => current = v.clone(),
                 None => match rloose::read_loose_ref(git_dir, &target)? {
@@ -229,8 +239,10 @@ fn peel_tag(store: &ObjectStore, oid: &str) -> Result<Option<String>, ServeError
         let (kind, content) = walk::resolve_object(store, &current)?;
         match kind {
             Kind::Tag => {
-                let refs = tag::refs(&content).map_err(|e| ServeError::Repo {
-                    detail: format!("malformed tag object {current} in our own store: {e}"),
+                let refs = tag::refs_with_format(&content, store.format()).map_err(|e| {
+                    ServeError::Repo {
+                        detail: format!("malformed tag object {current} in our own store: {e}"),
+                    }
                 })?;
                 current = refs.object;
                 peeled_any = true;

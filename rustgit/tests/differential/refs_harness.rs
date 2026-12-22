@@ -30,6 +30,10 @@ pub fn make_scratch_repo(name: &str, initial_refs: &[(&str, &str)]) -> PathBuf {
     let init = Command::new("git")
         .current_dir(&dir)
         .args([
+            "-c",
+            "init.defaultRefFormat=files",
+            "-c",
+            "init.defaultRefStorageFormat=files",
             "init",
             "-q",
             "--object-format=sha1",

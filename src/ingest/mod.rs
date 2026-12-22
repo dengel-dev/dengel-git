@@ -30,7 +30,7 @@ use std::io::{self, Cursor, Read, Seek, Write};
 pub(crate) mod disk;
 
 use flate2::read::ZlibDecoder;
-use sha1::{Digest, Sha1};
+use rustgit::object_format::ObjectFormat;
 
 use crate::object::Kind;
 
@@ -496,7 +496,7 @@ enum EntryBase {
     /// index at parse time - see the "previously seen entry boundary"
     /// check below).
     OffsetIndex(usize),
-    Oid([u8; 20]),
+    Oid(Vec<u8>),
 }
 
 struct ParsedEntry {
@@ -521,7 +521,17 @@ pub fn decode_pack(
     pack: &[u8],
     base_lookup: &dyn Fn(&str) -> Option<(Kind, Vec<u8>)>,
 ) -> Result<Vec<DecodedObject>, IngestError> {
-    decode_pack_inner(pack, base_lookup, usize::MAX, None)
+    decode_pack_with_format(pack, base_lookup, ObjectFormat::Sha1)
+}
+
+/// Decode a pack for the explicitly selected repository object format.
+#[allow(clippy::type_complexity, reason = "the shape is the format's")]
+pub fn decode_pack_with_format(
+    pack: &[u8],
+    base_lookup: &dyn Fn(&str) -> Option<(Kind, Vec<u8>)>,
+    format: ObjectFormat,
+) -> Result<Vec<DecodedObject>, IngestError> {
+    decode_pack_inner(pack, base_lookup, usize::MAX, None, format)
 }
 
 /// Decodes a pack with endpoint-specific object-count and aggregate byte
@@ -533,11 +543,22 @@ pub fn decode_pack_with_limits(
     base_lookup: &dyn Fn(&str) -> Option<(Kind, Vec<u8>)>,
     limits: DecodeLimits,
 ) -> Result<Vec<DecodedObject>, IngestError> {
+    decode_pack_with_limits_and_format(pack, base_lookup, limits, ObjectFormat::Sha1)
+}
+
+#[allow(clippy::type_complexity, reason = "the shape is the format's")]
+pub fn decode_pack_with_limits_and_format(
+    pack: &[u8],
+    base_lookup: &dyn Fn(&str) -> Option<(Kind, Vec<u8>)>,
+    limits: DecodeLimits,
+    format: ObjectFormat,
+) -> Result<Vec<DecodedObject>, IngestError> {
     decode_pack_inner(
         pack,
         base_lookup,
         limits.max_objects,
         Some(limits.max_object_bytes),
+        format,
     )
 }
 
@@ -547,9 +568,10 @@ fn decode_pack_inner(
     base_lookup: &dyn Fn(&str) -> Option<(Kind, Vec<u8>)>,
     max_objects: usize,
     aggregate_cap: Option<usize>,
+    format: ObjectFormat,
 ) -> Result<Vec<DecodedObject>, IngestError> {
     // --- header: magic, version, entry count -------------------------
-    if pack.len() < 12 + 20 {
+    if pack.len() < 12 + format.byte_len() {
         return Err(malformed("pack file", "too short for header and trailer"));
     }
     if &pack[0..4] != b"PACK" {
@@ -570,14 +592,14 @@ fn decode_pack_inner(
         ));
     }
 
-    // --- trailer: 20-byte SHA-1 over everything before it -------------
-    let trailer_start = pack.len() - 20;
+    // --- trailer: hash over everything before it -------------
+    let trailer_start = pack.len() - format.byte_len();
     let expected_trailer = &pack[trailer_start..];
-    let computed_trailer = Sha1::digest(&pack[..trailer_start]);
+    let computed_trailer = format.digest(&pack[..trailer_start]);
     if computed_trailer.as_slice() != expected_trailer {
         return Err(malformed(
             "pack trailer checksum",
-            "SHA-1 over the pack body does not match the trailer",
+            "object-format hash over the pack body does not match the trailer",
         ));
     }
 
@@ -621,15 +643,13 @@ fn decode_pack_inner(
             }
             OBJ_REF_DELTA => {
                 let end = pos
-                    .checked_add(20)
+                    .checked_add(format.byte_len())
                     .ok_or_else(|| malformed("ref-delta base", "offset overflow"))?;
                 let oid_bytes = pack
                     .get(pos..end)
-                    .ok_or_else(|| malformed("ref-delta base", "truncated 20-byte base oid"))?;
-                let mut oid = [0u8; 20];
-                oid.copy_from_slice(oid_bytes);
+                    .ok_or_else(|| malformed("ref-delta base", "truncated base oid"))?;
                 pos = end;
-                EntryBase::Oid(oid)
+                EntryBase::Oid(oid_bytes.to_vec())
             }
             OBJ_COMMIT | OBJ_TREE | OBJ_BLOB | OBJ_TAG => EntryBase::None,
             other => {
@@ -699,7 +719,7 @@ fn decode_pack_inner(
             let kind = type_to_kind(e.type_code)
                 .expect("non-delta entries were validated to have a known type at parse time");
             let content = std::mem::take(&mut e.payload);
-            let oid = rustgit::pack::pack::compute_oid(e.type_code, &content);
+            let oid = rustgit::pack::pack::compute_oid_with_format(e.type_code, &content, format);
             oid_to_index.entry(oid.clone()).or_insert(i);
             resolved[i] = Some((kind, content, 0));
         }
@@ -764,7 +784,11 @@ fn decode_pack_inner(
                     per_object_cap.min(remaining),
                 )?;
                 charge_budget(&mut object_bytes, content.len(), aggregate_cap)?;
-                let oid = rustgit::pack::pack::compute_oid(kind_to_type(base_kind), &content);
+                let oid = rustgit::pack::pack::compute_oid_with_format(
+                    kind_to_type(base_kind),
+                    &content,
+                    format,
+                );
                 oid_to_index.entry(oid).or_insert(i);
                 resolved[i] = Some((base_kind, content, depth));
                 swept = true;
@@ -808,7 +832,8 @@ fn decode_pack_inner(
                 per_object_cap.min(remaining),
             )?;
             charge_budget(&mut object_bytes, content.len(), aggregate_cap)?;
-            let oid = rustgit::pack::pack::compute_oid(kind_to_type(kind), &content);
+            let oid =
+                rustgit::pack::pack::compute_oid_with_format(kind_to_type(kind), &content, format);
             oid_to_index.entry(oid).or_insert(i);
             resolved[i] = Some((kind, content, 1));
             progressed = true;
@@ -847,7 +872,8 @@ fn decode_pack_inner(
         let (kind, content, _depth) = resolved[i]
             .take()
             .expect("every entry is resolved by this point: seeded, fixed-point, or base_lookup");
-        let oid = rustgit::pack::pack::compute_oid(kind_to_type(kind), &content);
+        let oid =
+            rustgit::pack::pack::compute_oid_with_format(kind_to_type(kind), &content, format);
         objects.push(DecodedObject {
             oid,
             kind,
@@ -871,26 +897,39 @@ fn decode_pack_inner(
 /// here - see the LimitExceeded branch below for why that's this module's
 /// deliberate choice rather than an oversight.
 pub fn write_idx_v2(pack: &[u8], objects: &[DecodedObject]) -> Result<Vec<u8>, IngestError> {
-    if pack.len() < 20 {
+    write_idx_v2_with_format(pack, objects, ObjectFormat::Sha1)
+}
+
+pub fn write_idx_v2_with_format(
+    pack: &[u8],
+    objects: &[DecodedObject],
+    format: ObjectFormat,
+) -> Result<Vec<u8>, IngestError> {
+    if pack.len() < format.byte_len() {
         return Err(malformed(
             "pack file",
             "too short to contain a trailer checksum",
         ));
     }
     write_index(
-        &pack[pack.len() - 20..],
+        &pack[pack.len() - format.byte_len()..],
         objects
             .iter()
             .map(|obj| (obj.oid.as_str(), obj.crc32, obj.offset)),
+        format,
     )
 }
 
 fn write_index<'a>(
     pack_checksum: &[u8],
     entries: impl Iterator<Item = (&'a str, u32, u64)>,
+    format: ObjectFormat,
 ) -> Result<Vec<u8>, IngestError> {
     let mut sorted: Vec<_> = entries.collect();
     sorted.sort_by_key(|entry| entry.0);
+    if sorted.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(malformed("pack index", "duplicate object ID in pack"));
+    }
 
     let mut idx = Vec::new();
     idx.extend_from_slice(&[0xff, b't', b'O', b'c']);
@@ -914,13 +953,13 @@ fn write_index<'a>(
 
     // Sorted oid, CRC, and offset tables share the same order.
     for (oid, _, _) in &sorted {
-        if oid.len() != 40 || !oid.is_ascii() {
+        if !format.valid_oid(oid) {
             return Err(malformed(
                 "object oid",
-                format!("expected 40 hex chars: {oid}"),
+                format!("expected {} lowercase hex chars: {oid}", format.hex_len()),
             ));
         }
-        for i in 0..20 {
+        for i in 0..format.byte_len() {
             let byte = u8::from_str_radix(&oid[i * 2..i * 2 + 2], 16)
                 .map_err(|_| malformed("object oid", format!("not valid hex: {oid}")))?;
             idx.push(byte);
@@ -942,7 +981,7 @@ fn write_index<'a>(
     }
 
     idx.extend_from_slice(pack_checksum);
-    let idx_checksum = Sha1::digest(&idx);
+    let idx_checksum = format.digest(&idx);
     idx.extend_from_slice(&idx_checksum);
 
     Ok(idx)
@@ -951,6 +990,7 @@ fn write_index<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha1::{Digest, Sha1};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1001,6 +1041,68 @@ mod tests {
         let checksum = Sha1::digest(&pack);
         pack.extend_from_slice(&checksum);
         pack
+    }
+
+    #[test]
+    fn duplicate_object_names_cannot_be_published_as_a_pack_index() {
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let dir = tempfile::tempdir().unwrap();
+            let entry = packed_entry(OBJ_BLOB, b"duplicate", &[]);
+            let mut pack = b"PACK\0\0\0\x02".to_vec();
+            pack.extend_from_slice(&2u32.to_be_bytes());
+            pack.extend_from_slice(&entry);
+            pack.extend_from_slice(&entry);
+            pack.extend_from_slice(&format.digest(&pack));
+            let objects = decode_pack_with_format(&pack, &|_| None, format).unwrap();
+            assert!(write_idx_v2_with_format(&pack, &objects, format).is_err());
+            fs::write(dir.path().join("incoming.pack"), pack).unwrap();
+            let limits = DecodeLimits {
+                max_objects: 2,
+                max_object_bytes: 64,
+            };
+            let staged = disk::decode_with_format(dir.path(), limits, &|_| None, format).unwrap();
+            assert!(staged.write_pack(dir.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn sha256_ingress_resolves_a_ref_delta_and_rejects_mixed_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let format = ObjectFormat::Sha256;
+        let base = b"abc";
+        let base_name = format.digest(b"blob 3\0abc");
+        let target = b"abcd";
+        let entry = packed_entry(OBJ_REF_DELTA, &[3, 4, 0x90, 3, 1, b'd'], &base_name);
+        let mut pack = b"PACK\0\0\0\x02".to_vec();
+        pack.extend_from_slice(&1u32.to_be_bytes());
+        pack.extend_from_slice(&entry);
+        pack.extend_from_slice(&format.digest(&pack));
+        let limits = DecodeLimits {
+            max_objects: 2,
+            max_object_bytes: 64,
+        };
+        let lookup = |oid: &str| (oid == hex(&base_name)).then(|| (Kind::Blob, base.to_vec()));
+        let objects = decode_pack_with_limits_and_format(&pack, &lookup, limits, format).unwrap();
+        assert_eq!(objects[0].content, target);
+        assert_eq!(objects[0].oid, format.hash_hex(b"blob 4\0abcd"));
+        assert!(decode_pack_with_limits(&pack, &lookup, limits).is_err());
+        fs::write(dir.path().join("incoming.pack"), &pack).unwrap();
+        let resolved = disk::decode_with_format(dir.path(), limits, &lookup, format).unwrap();
+        assert_eq!(
+            resolved.write_pack(dir.path()).unwrap().len(),
+            format.hex_len()
+        );
+        let prepared = fs::read(dir.path().join("prepared.pack")).unwrap();
+        let decoded = decode_pack_with_format(&prepared, &|_| None, format).unwrap();
+        assert_eq!(decoded[0].content, target);
+        assert_eq!(
+            write_idx_v2_with_format(&prepared, &decoded, format).unwrap(),
+            fs::read(dir.path().join("prepared.idx")).unwrap()
+        );
+        assert!(disk::decode_with_format(dir.path(), limits, &lookup, ObjectFormat::Sha1).is_err());
+        pack.pop();
+        fs::write(dir.path().join("incoming.pack"), pack).unwrap();
+        assert!(disk::decode_with_format(dir.path(), limits, &lookup, format).is_err());
     }
 
     fn repeated_copy_delta(size: u8) -> Vec<u8> {
@@ -1487,7 +1589,20 @@ mod tests {
     /// git to pack it, and returns the raw `.pack` bytes.
     fn build_real_pack(label: &str) -> Vec<u8> {
         let dir = scratch_dir(label);
-        run_git_ok(&dir, &["init", "-q", "-b", "main"]);
+        run_git_ok(
+            &dir,
+            &[
+                "-c",
+                "init.defaultRefFormat=files",
+                "-c",
+                "init.defaultRefStorageFormat=files",
+                "init",
+                "-q",
+                "--object-format=sha1",
+                "-b",
+                "main",
+            ],
+        );
         run_git_ok(&dir, &["config", "user.email", "g1-ingest@example.com"]);
         run_git_ok(&dir, &["config", "user.name", "g1-ingest"]);
 
@@ -1607,7 +1722,19 @@ mod tests {
         ));
         fs::remove_dir_all(&verify_dir).ok();
         fs::create_dir_all(&verify_dir).unwrap();
-        run_git_ok(&verify_dir, &["init", "-q", "--bare"]);
+        run_git_ok(
+            &verify_dir,
+            &[
+                "-c",
+                "init.defaultRefFormat=files",
+                "-c",
+                "init.defaultRefStorageFormat=files",
+                "init",
+                "-q",
+                "--bare",
+                "--object-format=sha1",
+            ],
+        );
 
         let pack_sha = hex(&Sha1::digest(&pack));
         let pack_dir = verify_dir.join("objects/pack");

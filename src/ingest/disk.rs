@@ -4,6 +4,7 @@
 
 use super::*;
 use flate2::{write::ZlibEncoder, Compression, Decompress, FlushDecompress, Status};
+use rustgit::object_format::ObjectHasher;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, SeekFrom};
@@ -29,6 +30,7 @@ pub(crate) struct Object {
 }
 
 pub(crate) struct DecodedPack {
+    format: ObjectFormat,
     spool: PathBuf,
     objects: Vec<Object>,
     by_oid: HashMap<String, usize>,
@@ -61,7 +63,7 @@ impl DecodedPack {
         let file = File::create(dir.join("prepared.pack")).map_err(spool_error)?;
         let mut pack = PackWriter {
             output: BufWriter::new(file),
-            sha: Sha1::new(),
+            sha: self.format.hasher(),
             crc: crc32fast::Hasher::new(),
             offset: 0,
         };
@@ -98,7 +100,7 @@ impl DecodedPack {
         pack.output.get_ref().sync_all().map_err(spool_error)?;
 
         let mut idx = File::create(dir.join("prepared.idx")).map_err(spool_error)?;
-        idx.write_all(&write_index(&checksum, index.into_iter())?)
+        idx.write_all(&write_index(&checksum, index.into_iter(), self.format)?)
             .map_err(spool_error)?;
         idx.sync_all().map_err(spool_error)?;
         Ok(hex(&checksum))
@@ -117,7 +119,7 @@ fn file_span(path: &Path, span: Span) -> io::Result<io::Take<File>> {
     Ok(file.take(span.len))
 }
 
-fn hash_reader(mut input: impl Read, sha: &mut Sha1) -> io::Result<u64> {
+fn hash_reader(mut input: impl Read, sha: &mut ObjectHasher) -> io::Result<u64> {
     let mut buf = [0; 32 * 1024];
     let mut bytes = 0;
     loop {
@@ -130,14 +132,19 @@ fn hash_reader(mut input: impl Read, sha: &mut Sha1) -> io::Result<u64> {
     }
 }
 
-fn object_oid(path: &Path, kind: Kind, span: Span) -> Result<String, IngestError> {
+fn object_oid(
+    path: &Path,
+    kind: Kind,
+    span: Span,
+    format: ObjectFormat,
+) -> Result<String, IngestError> {
     let name = match kind {
         Kind::Commit => "commit",
         Kind::Tree => "tree",
         Kind::Blob => "blob",
         Kind::Tag => "tag",
     };
-    let mut sha = Sha1::new();
+    let mut sha = format.hasher();
     sha.update(format!("{name} {}\0", span.len).as_bytes());
     let copied =
         hash_reader(file_span(path, span).map_err(spool_error)?, &mut sha).map_err(spool_error)?;
@@ -149,7 +156,7 @@ fn object_oid(path: &Path, kind: Kind, span: Span) -> Result<String, IngestError
 
 struct PackWriter {
     output: BufWriter<File>,
-    sha: Sha1,
+    sha: ObjectHasher,
     crc: crc32fast::Hasher,
     offset: u64,
 }
@@ -193,15 +200,19 @@ fn read_prefix(
     Err(malformed(what, "varint exceeds 10 bytes"))
 }
 
-fn verify_checksum(file: &mut File, body_len: u64) -> Result<(), IngestError> {
-    let mut sha = Sha1::new();
+fn verify_checksum(
+    file: &mut File,
+    body_len: u64,
+    format: ObjectFormat,
+) -> Result<(), IngestError> {
+    let mut sha = format.hasher();
     hash_reader(file.take(body_len), &mut sha).map_err(spool_error)?;
-    let mut trailer = [0; 20];
+    let mut trailer = vec![0; format.byte_len()];
     file.read_exact(&mut trailer).map_err(spool_error)?;
     if sha.finalize().as_slice() != trailer {
         return Err(malformed(
             "pack trailer checksum",
-            "SHA-1 over the pack body does not match the trailer",
+            "object-format hash over the pack body does not match the trailer",
         ));
     }
     file.rewind().map_err(spool_error)
@@ -248,20 +259,31 @@ fn inflate_to(
 /// Decode and verify the staged wire pack. Out-of-pack delta bases use
 /// the same object store as connectivity checking.
 #[allow(clippy::type_complexity, reason = "the shape is the format's")]
+#[cfg(test)]
 pub(crate) fn decode(
     dir: &Path,
     limits: DecodeLimits,
     base_lookup: &dyn Fn(&str) -> Option<(Kind, Vec<u8>)>,
+) -> Result<DecodedPack, IngestError> {
+    decode_with_format(dir, limits, base_lookup, ObjectFormat::Sha1)
+}
+
+#[allow(clippy::type_complexity, reason = "the shape is the format's")]
+pub(crate) fn decode_with_format(
+    dir: &Path,
+    limits: DecodeLimits,
+    base_lookup: &dyn Fn(&str) -> Option<(Kind, Vec<u8>)>,
+    format: ObjectFormat,
 ) -> Result<DecodedPack, IngestError> {
     let mut file = File::open(dir.join("incoming.pack")).map_err(spool_error)?;
     let body_len = file
         .metadata()
         .map_err(spool_error)?
         .len()
-        .checked_sub(20)
+        .checked_sub(format.byte_len() as u64)
         .filter(|len| *len >= 12)
         .ok_or_else(|| malformed("pack file", "too short for header and trailer"))?;
-    verify_checksum(&mut file, body_len)?;
+    verify_checksum(&mut file, body_len, format)?;
     let mut reader = BufReader::new(file.take(body_len));
     let mut header = [0; 12];
     reader.read_exact(&mut header).map_err(spool_error)?;
@@ -308,11 +330,11 @@ pub(crate) fn decode(
                 EntryBase::OffsetIndex(base)
             }
             OBJ_REF_DELTA => {
-                let mut oid = [0; 20];
+                let mut oid = vec![0; format.byte_len()];
                 reader
                     .read_exact(&mut oid)
                     .map_err(|e| malformed("ref-delta base", e.to_string()))?;
-                pack_offset += 20;
+                pack_offset += format.byte_len() as u64;
                 EntryBase::Oid(oid)
             }
             OBJ_COMMIT | OBJ_TREE | OBJ_BLOB | OBJ_TAG => EntryBase::None,
@@ -339,12 +361,12 @@ pub(crate) fn decode(
         spool_end += span.len;
         offsets.insert(entry_offset, index);
 
-        match base {
+        match &base {
             EntryBase::None => {
                 let kind =
                     type_to_kind(header.type_code).expect("plain object type validated above");
                 output.flush().map_err(spool_error)?;
-                let oid = object_oid(&spool, kind, span)?;
+                let oid = object_oid(&spool, kind, span, format)?;
                 by_oid.entry(oid.clone()).or_insert(index);
                 *slot = Some(Object {
                     oid,
@@ -354,8 +376,8 @@ pub(crate) fn decode(
                 });
                 ready.push_back(index);
             }
-            EntryBase::OffsetIndex(parent) => dependencies[parent].push(index),
-            EntryBase::Oid(oid) => by_base_oid.entry(hex(&oid)).or_default().push(index),
+            EntryBase::OffsetIndex(parent) => dependencies[*parent].push(index),
+            EntryBase::Oid(oid) => by_base_oid.entry(hex(oid)).or_default().push(index),
         }
         entries.push(Entry {
             pack_offset: entry_offset,
@@ -399,6 +421,7 @@ pub(crate) fn decode(
                     &entries[child],
                     spool_end,
                     (limits.max_object_bytes - used).min(MAX_DECOMPRESSED_SIZE),
+                    format,
                 )?;
                 used += object.span.len as usize;
                 spool_end += object.span.len;
@@ -440,6 +463,7 @@ pub(crate) fn decode(
                 &entries[child],
                 spool_end,
                 (limits.max_object_bytes - used).min(MAX_DECOMPRESSED_SIZE),
+                format,
             )?;
             used += object.span.len as usize;
             spool_end += object.span.len;
@@ -460,6 +484,7 @@ pub(crate) fn decode(
         })
         .collect::<Result<_, _>>()?;
     Ok(DecodedPack {
+        format,
         spool,
         objects,
         by_oid,
@@ -480,6 +505,7 @@ fn resolve_delta(
     entry: &Entry,
     start: u64,
     cap: usize,
+    format: ObjectFormat,
 ) -> Result<Object, IngestError> {
     if depth > MAX_DELTA_CHAIN {
         return Err(limit_exceeded(
@@ -494,7 +520,7 @@ fn resolve_delta(
     let len = apply_delta_to(base, span.start, span.len, &mut delta, output, cap)?;
     let span = Span { start, len };
     output.flush().map_err(spool_error)?;
-    let oid = object_oid(spool, kind, span)?;
+    let oid = object_oid(spool, kind, span, format)?;
     Ok(Object {
         oid,
         kind,

@@ -33,8 +33,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use super::lock::{LockError, RefLock};
-use super::loose::{self, LooseRefValue, ZERO_OID};
+use super::loose::{self, LooseRefValue};
 use super::packed;
+use crate::object_format::ObjectFormat;
 use crate::pack::odb::resolve_oid_in_git_dir;
 
 #[derive(Debug, Clone)]
@@ -133,20 +134,60 @@ impl From<std::io::Error> for TransactionError {
 /// existence per git-pack-refs.adoc: "When a ref is missing from the
 /// traditional $GIT_DIR/refs directory hierarchy, it is looked up in
 /// this file").
-fn resolve_current(git_dir: &Path, refname: &str) -> std::io::Result<Option<String>> {
+fn resolve_current(
+    git_dir: &Path,
+    refname: &str,
+    format: ObjectFormat,
+) -> std::io::Result<Option<String>> {
     if let Some(value) = loose::read_loose_ref(git_dir, refname)? {
         return Ok(match value {
+            LooseRefValue::Oid(oid) if !format.valid_oid(&oid) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid loose ref object ID",
+                ));
+            }
             LooseRefValue::Oid(oid) => Some(oid),
             LooseRefValue::Symref(_) => None, // R1 scope: symrefs not handled as update targets
         });
     }
-    let packed = packed::read_packed_refs(git_dir)?;
+    let packed = packed::read_packed_refs_with_format(git_dir, format)?;
     Ok(packed.entries.get(refname).map(|e| e.oid.clone()))
 }
 
 /// Execute a batch of operations as a single all-or-nothing
 /// transaction against the loose+packed backend rooted at `git_dir`.
 pub fn execute_transaction(git_dir: &Path, ops: &[RefOp]) -> Result<(), TransactionError> {
+    let format = ObjectFormat::from_git_dir(git_dir)?;
+    execute_transaction_with_format(git_dir, ops, format)
+}
+
+/// Execute using the explicitly supplied repository object format.
+pub fn execute_transaction_with_format(
+    git_dir: &Path,
+    ops: &[RefOp],
+    format: ObjectFormat,
+) -> Result<(), TransactionError> {
+    // Validate the entire batch before acquiring locks or modifying refs.
+    for op in ops {
+        let (new, old) = match op {
+            RefOp::Update { new, old, .. } => (Some(new), old.as_ref()),
+            RefOp::Create { new, .. } => (Some(new), None),
+            RefOp::Delete { old, .. } | RefOp::Verify { old, .. } => (None, old.as_ref()),
+        };
+        if new.into_iter().chain(old).any(|oid| !format.valid_oid(oid)) {
+            return Err(TransactionError::InvalidOperation {
+                refname: op.refname().to_owned(),
+                reason: "object ID does not match repository format".into(),
+            });
+        }
+    }
+    // A loose ref may shadow a packed entry. Validate packed data before
+    // publishing any deletion so a malformed packed file cannot cause a
+    // partial update.
+    if ops.iter().any(|op| matches!(op, RefOp::Delete { .. })) {
+        packed::read_packed_refs_with_format(git_dir, format)?;
+    }
     // Reject repeated refs up front (doc: "a repeated <ref> produce an error").
     let mut seen = std::collections::HashSet::new();
     for op in ops {
@@ -169,12 +210,12 @@ pub fn execute_transaction(git_dir: &Path, ops: &[RefOp]) -> Result<(), Transact
                     source: e,
                 })?;
 
-            let current = resolve_current(git_dir, refname)?;
+            let current = resolve_current(git_dir, refname, format)?;
 
             match op {
                 RefOp::Update { old, new, .. } => {
-                    check_update_precondition(refname, &current, old.as_deref())?;
-                    if new == ZERO_OID {
+                    check_update_precondition(refname, &current, old.as_deref(), format)?;
+                    if new == format.zero_oid() {
                         return Err(TransactionError::InvalidOperation {
                             refname: refname.to_string(),
                             reason: "update to zero-oid should be expressed as delete (R1 scope: not auto-converted)".into(),
@@ -183,7 +224,7 @@ pub fn execute_transaction(git_dir: &Path, ops: &[RefOp]) -> Result<(), Transact
                     check_object_exists(git_dir, refname, new)?;
                 }
                 RefOp::Create { new, .. } => {
-                    if new == ZERO_OID {
+                    if new == format.zero_oid() {
                         return Err(TransactionError::InvalidOperation {
                             refname: refname.to_string(),
                             reason: "create new-oid may not be zero".into(),
@@ -201,7 +242,7 @@ pub fn execute_transaction(git_dir: &Path, ops: &[RefOp]) -> Result<(), Transact
                     check_object_exists(git_dir, refname, new)?;
                 }
                 RefOp::Delete { old, .. } => {
-                    if old.as_deref() == Some(ZERO_OID) {
+                    if old.as_deref() == Some(format.zero_oid()) {
                         return Err(TransactionError::InvalidOperation {
                             refname: refname.to_string(),
                             reason: "delete old-oid may not be zero".into(),
@@ -239,7 +280,7 @@ pub fn execute_transaction(git_dir: &Path, ops: &[RefOp]) -> Result<(), Transact
                     // NOTE the asymmetry documented above: omitted
                     // old-oid means "must not exist" for verify,
                     // unlike update/delete where it means "no check".
-                    let expect_absent = matches!(old.as_deref(), None | Some(ZERO_OID));
+                    let expect_absent = old.as_deref().is_none_or(|oid| oid == format.zero_oid());
                     if expect_absent {
                         if current.is_some() {
                             return Err(TransactionError::PreconditionFailed {
@@ -287,7 +328,7 @@ pub fn execute_transaction(git_dir: &Path, ops: &[RefOp]) -> Result<(), Transact
             }
             RefOp::Delete { refname, .. } => {
                 lock.commit_delete()?;
-                remove_from_packed_refs_if_present(git_dir, refname)?;
+                remove_from_packed_refs_if_present(git_dir, refname, format)?;
             }
             RefOp::Verify { .. } => {
                 lock.abort(); // no change to make, just release
@@ -323,10 +364,11 @@ fn check_update_precondition(
     refname: &str,
     current: &Option<String>,
     old: Option<&str>,
+    format: ObjectFormat,
 ) -> Result<(), TransactionError> {
     match old {
         None => Ok(()), // no precondition
-        Some(expected) if expected == ZERO_OID => {
+        Some(expected) if expected == format.zero_oid() => {
             if current.is_some() {
                 Err(TransactionError::PreconditionFailed {
                     refname: refname.to_string(),
@@ -355,8 +397,12 @@ fn check_update_precondition(
 /// gone.) R4 exercises this path directly (deleting a packed-only ref
 /// goes through here too, since there's no loose lock target to
 /// delete in that case - see the R4 test for how that's handled).
-fn remove_from_packed_refs_if_present(git_dir: &Path, refname: &str) -> std::io::Result<()> {
-    let mut packed = packed::read_packed_refs(git_dir)?;
+fn remove_from_packed_refs_if_present(
+    git_dir: &Path,
+    refname: &str,
+    format: ObjectFormat,
+) -> std::io::Result<()> {
+    let mut packed = packed::read_packed_refs_with_format(git_dir, format)?;
     if packed.entries.remove(refname).is_some() {
         rewrite_packed_refs(git_dir, &packed)?;
     }

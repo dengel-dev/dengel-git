@@ -26,7 +26,7 @@ use small_repo::{git, small_repo};
 fn smoke_capability_advertisement() {
     let fixture = small_repo();
     let repo = fixture.path();
-    let mut client = UploadPackClient::spawn(&repo).expect("failed to spawn git upload-pack");
+    let mut client = UploadPackClient::spawn(repo).expect("failed to spawn git upload-pack");
     let caps = read_capability_advertisement(&mut client)
         .expect("failed to read capability advertisement");
 
@@ -46,7 +46,7 @@ fn smoke_capability_advertisement() {
 fn smoke_ls_refs_all() {
     let fixture = small_repo();
     let repo = fixture.path();
-    let mut client = UploadPackClient::spawn(&repo).expect("failed to spawn git upload-pack");
+    let mut client = UploadPackClient::spawn(repo).expect("failed to spawn git upload-pack");
     let _caps = read_capability_advertisement(&mut client).unwrap();
 
     let entries = ls_refs(&mut client, &LsRefsRequest::default()).expect("ls-refs failed");
@@ -264,9 +264,9 @@ fn head_oid_of(repo: &std::path::Path) -> String {
 fn p2_fetch_full_clone_matches_oracle() {
     let fixture = small_repo();
     let repo = fixture.path();
-    let head_oid = head_oid_of(&repo);
+    let head_oid = head_oid_of(repo);
     assert_fetch_matches_oracle(
-        &repo,
+        repo,
         vec![head_oid],
         vec![],
         "p2-full",
@@ -283,7 +283,7 @@ fn p2_fetch_incremental_matches_oracle() {
     let full_have = git(repo, &["rev-parse", "HEAD~1"]);
 
     assert_fetch_matches_oracle(
-        &repo,
+        repo,
         vec![head_oid],
         vec![full_have],
         "p2-incremental",
@@ -435,7 +435,7 @@ fn p3_multi_round_negotiation_medium_corpus() {
 
     let (resp, rounds) = fetch_multi_round(
         &mut client,
-        &[head_oid.clone()],
+        std::slice::from_ref(&head_oid),
         &[decoy, ancestor_oid.clone()],
         1,
     )
@@ -483,8 +483,7 @@ fn p3_multi_round_negotiation_medium_corpus() {
 fn p4_legacy_server_detected_cleanly() {
     let fixture = small_repo();
     let repo = fixture.path();
-    let mut client =
-        UploadPackClient::spawn_legacy(&repo).expect("failed to spawn git upload-pack");
+    let mut client = UploadPackClient::spawn_legacy(repo).expect("failed to spawn git upload-pack");
     let result = read_capability_advertisement(&mut client);
 
     match result {
@@ -523,7 +522,7 @@ fn p4_legacy_server_detected_cleanly() {
 fn p4_normal_spawn_still_speaks_v2() {
     let fixture = small_repo();
     let repo = fixture.path();
-    let mut client = UploadPackClient::spawn(&repo).expect("failed to spawn git upload-pack");
+    let mut client = UploadPackClient::spawn(repo).expect("failed to spawn git upload-pack");
     let caps =
         read_capability_advertisement(&mut client).expect("v2 spawn should still parse cleanly");
     assert!(caps.has("ls-refs"));

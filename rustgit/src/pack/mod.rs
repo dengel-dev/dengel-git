@@ -14,6 +14,7 @@ pub mod odb;
 pub mod pack;
 pub mod writer;
 
+use crate::object_format::ObjectFormat;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -33,20 +34,28 @@ pub struct ReadObject {
 /// deliberately delta-free fixtures.
 /// Returns (resolved objects, count of delta entries skipped).
 pub fn read_all_non_delta(idx_path: &Path, pack_path: &Path) -> (Vec<ReadObject>, usize) {
-    let idx = idx::parse(idx_path).expect("failed to parse idx");
+    read_all_non_delta_with_format(idx_path, pack_path, ObjectFormat::Sha1)
+}
+
+pub fn read_all_non_delta_with_format(
+    idx_path: &Path,
+    pack_path: &Path,
+    format: ObjectFormat,
+) -> (Vec<ReadObject>, usize) {
+    let idx = idx::parse_with_format(idx_path, format).expect("failed to parse idx");
     let pack_data = pack::read_pack_file(pack_path).expect("failed to read pack file");
 
     let mut objects = Vec::new();
     let mut skipped_deltas = 0usize;
 
     for entry in &idx.entries {
-        let raw = pack::read_raw_entry(&pack_data, entry.offset);
+        let raw = pack::read_raw_entry_with_format(&pack_data, entry.offset, format);
         if matches!(raw.kind, pack::OBJ_OFS_DELTA | pack::OBJ_REF_DELTA) {
             skipped_deltas += 1;
             continue;
         }
 
-        let oid = pack::compute_oid(raw.kind, &raw.content);
+        let oid = pack::compute_oid_with_format(raw.kind, &raw.content, format);
         assert_eq!(
             oid, entry.oid,
             "computed oid does not match idx oid at offset {}",
@@ -72,7 +81,15 @@ pub fn read_all_non_delta(idx_path: &Path, pack_path: &Path) -> (Vec<ReadObject>
 /// inflated/applied once, which matters for real repacked corpora
 /// where chain depth can run into the dozens.
 pub fn read_all(idx_path: &Path, pack_path: &Path) -> Vec<ReadObject> {
-    read_all_impl(idx_path, pack_path, None)
+    read_all_with_format(idx_path, pack_path, ObjectFormat::Sha1)
+}
+
+pub fn read_all_with_format(
+    idx_path: &Path,
+    pack_path: &Path,
+    format: ObjectFormat,
+) -> Vec<ReadObject> {
+    read_all_impl(idx_path, pack_path, None, format)
 }
 
 /// Same as read_all, but for a THIN pack (M5): OBJ_REF_DELTA entries
@@ -80,11 +97,25 @@ pub fn read_all(idx_path: &Path, pack_path: &Path) -> Vec<ReadObject> {
 /// by looking `base_repo` up instead (see odb.rs) - the defining
 /// property of a thin pack is that some bases live outside it.
 pub fn read_all_thin(idx_path: &Path, pack_path: &Path, base_repo: &Path) -> Vec<ReadObject> {
-    read_all_impl(idx_path, pack_path, Some(base_repo))
+    read_all_thin_with_format(idx_path, pack_path, base_repo, ObjectFormat::Sha1)
 }
 
-fn read_all_impl(idx_path: &Path, pack_path: &Path, base_repo: Option<&Path>) -> Vec<ReadObject> {
-    let idx = idx::parse(idx_path).expect("failed to parse idx");
+pub fn read_all_thin_with_format(
+    idx_path: &Path,
+    pack_path: &Path,
+    base_repo: &Path,
+    format: ObjectFormat,
+) -> Vec<ReadObject> {
+    read_all_impl(idx_path, pack_path, Some(base_repo), format)
+}
+
+fn read_all_impl(
+    idx_path: &Path,
+    pack_path: &Path,
+    base_repo: Option<&Path>,
+    format: ObjectFormat,
+) -> Vec<ReadObject> {
+    let idx = idx::parse_with_format(idx_path, format).expect("failed to parse idx");
     let pack_data = pack::read_pack_file(pack_path).expect("failed to read pack file");
 
     let oid_to_offset: HashMap<&str, u64> = idx
@@ -104,8 +135,9 @@ fn read_all_impl(idx_path: &Path, pack_path: &Path, base_repo: Option<&Path>) ->
             &mut cache,
             0,
             base_repo,
+            format,
         );
-        let oid = pack::compute_oid(kind, &content);
+        let oid = pack::compute_oid_with_format(kind, &content, format);
         assert_eq!(
             oid, entry.oid,
             "computed oid does not match idx oid at offset {}",
@@ -131,6 +163,7 @@ fn resolve_at(
     cache: &mut HashMap<u64, (u8, Vec<u8>)>,
     depth: usize,
     base_repo: Option<&Path>,
+    format: ObjectFormat,
 ) -> (u8, Vec<u8>) {
     if let Some(cached) = cache.get(&offset) {
         return cached.clone();
@@ -143,7 +176,7 @@ fn resolve_at(
         offset
     );
 
-    let raw = pack::read_raw_entry(pack_data, offset);
+    let raw = pack::read_raw_entry_with_format(pack_data, offset, format);
 
     let resolved = match raw.base {
         pack::BaseRef::None => (raw.kind, raw.content),
@@ -155,6 +188,7 @@ fn resolve_at(
                 cache,
                 depth + 1,
                 base_repo,
+                format,
             );
             let content = delta::apply_delta(&base_content, &raw.content);
             (base_kind, content)
@@ -173,6 +207,7 @@ fn resolve_at(
                         cache,
                         depth + 1,
                         base_repo,
+                        format,
                     );
                     let content = delta::apply_delta(&base_content, &raw.content);
                     (base_kind, content)

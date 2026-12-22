@@ -17,8 +17,10 @@ use super::{commands, connectivity, publication, quarantine, ReceiveError};
 use crate::ingest;
 use crate::object::{commit, tag, tree, Kind};
 use crate::server;
+use rustgit::object_format::ObjectFormat;
 use rustgit::protocol::pktline::{self, PktLine};
 use rustgit::refs::checkpoint::checkpoint;
+#[cfg(test)]
 use rustgit::refs::loose::ZERO_OID;
 #[cfg(test)]
 use rustgit::refs::transaction::RefOp;
@@ -121,7 +123,7 @@ pub fn serve_receive_pack_with_admission(
     output.write_all(&advertisement(git_dir)?)?;
     output.flush()?;
 
-    let report = process_push(git_dir, &mut input, policy, admit)?;
+    let report = process_push(git_dir, &mut input, policy, admit, |_, _| {})?;
     output.write_all(&report)?;
     output.flush()?;
     Ok(())
@@ -136,8 +138,9 @@ pub(crate) fn handle_receive_reader(
     input: &mut dyn Read,
     policy: &ReceivePolicy,
     admit: impl FnOnce() -> std::io::Result<PublicationAdmission>,
+    observe: impl FnOnce(&[commands::RefUpdate], bool),
 ) -> Result<Vec<u8>, ReceiveError> {
-    process_push(git_dir, input, policy, admit)
+    process_push(git_dir, input, policy, admit, observe)
 }
 
 /// gitprotocol-pack.adoc, "Reference Discovery" (push side), which
@@ -156,16 +159,21 @@ pub(crate) fn handle_receive_reader(
 /// server's transports (stdio/ssh-equivalent, smart-HTTP) never use.
 pub(crate) fn advertisement(git_dir: &Path) -> Result<Vec<u8>, ReceiveError> {
     let _read = publication::read_guard(git_dir)?;
+    let format = ObjectFormat::from_git_dir(git_dir)?;
+    let capabilities = match format {
+        ObjectFormat::Sha1 => CAPABILITIES.to_owned(),
+        ObjectFormat::Sha256 => format!("{CAPABILITIES} object-format=sha256"),
+    };
     let refs = server::ls_refs::enumerate_all_refs(git_dir)?;
 
     let mut out = Vec::new();
     if refs.is_empty() {
-        let line = format!("{ZERO_OID} capabilities^{{}}\0{CAPABILITIES}\n");
+        let line = format!("{} capabilities^{{}}\0{capabilities}\n", format.zero_oid());
         out.extend_from_slice(&pktline::encode_data(line.as_bytes()));
     } else {
         for (i, (refname, oid)) in refs.iter().enumerate() {
             let line = if i == 0 {
-                format!("{oid} {refname}\0{CAPABILITIES}\n")
+                format!("{oid} {refname}\0{capabilities}\n")
             } else {
                 format!("{oid} {refname}\n")
             };
@@ -198,13 +206,33 @@ fn process_push(
     input: &mut dyn Read,
     policy: &ReceivePolicy,
     admit: impl FnOnce() -> std::io::Result<PublicationAdmission>,
+    observe: impl FnOnce(&[commands::RefUpdate], bool),
 ) -> Result<Vec<u8>, ReceiveError> {
     let mut input = input;
-    let (updates, _capabilities) = read_command_list(&mut input)?;
+    let format = ObjectFormat::from_git_dir(git_dir)?;
+    let (updates, capabilities) = match read_command_list_with_format(&mut input, format) {
+        Ok(value) => value,
+        Err(error) => {
+            observe(&[], false);
+            return Err(error);
+        }
+    };
     if updates.is_empty() {
         return Ok(Vec::new());
     }
-
+    let requested_format = capabilities
+        .split_whitespace()
+        .filter_map(|cap| cap.strip_prefix("object-format="))
+        .collect::<Vec<_>>();
+    if requested_format.len() > 1
+        || requested_format.first().copied().unwrap_or("sha1") != format.name()
+    {
+        observe(&updates, false);
+        return Err(malformed(
+            "object format",
+            "client object format does not match repository",
+        ));
+    }
     // Policy refusal comes before the pack is even read: nothing of a push
     // that touches a non-candidate ref is processed, and the whole push is
     // reported rejected through the same reject-all path as a failed
@@ -223,6 +251,7 @@ fn process_push(
                     primary_reason: CANDIDATE_ONLY_MESSAGE.to_string(),
                 },
             );
+            observe(&updates, false);
             return Ok(out);
         }
     }
@@ -241,6 +270,7 @@ fn process_push(
                 primary_reason: RESERVED_REF_MESSAGE.to_string(),
             },
         );
+        observe(&updates, false);
         return Ok(out);
     }
 
@@ -256,7 +286,7 @@ fn process_push(
         let accept_pack = |input: &mut dyn Read| -> Result<quarantine::Quarantine, ReceiveError> {
             let quarantine = quarantine::Quarantine::create(git_dir)?;
             let mut ingress = std::fs::File::create(quarantine.dir().join("incoming.pack"))?;
-            stage_pack(input, &mut ingress)?;
+            stage_pack(input, &mut ingress, format)?;
             ingress.sync_all()?;
             checkpoint("after_quarantine_write");
             Ok(quarantine)
@@ -265,6 +295,7 @@ fn process_push(
             Ok(quarantine) => Some(quarantine),
             Err(error) => {
                 append_unpack_failure(&mut out, &updates, &error.to_string());
+                observe(&updates, false);
                 return Ok(out);
             }
         }
@@ -272,7 +303,9 @@ fn process_push(
         None
     };
 
-    match run_pipeline(git_dir, &updates, staged, admit) {
+    let result = run_pipeline(git_dir, &updates, staged, admit);
+    observe(&updates, result.is_ok());
+    match result {
         Ok(()) => append_report_status(&mut out, &updates, &Outcome::Success),
         Err(StageError::PolicyRejected(reason)) => append_report_status(
             &mut out,
@@ -400,38 +433,44 @@ fn run_pipeline(
         let _read = publication::read_guard(git_dir).map_err(stage_unpack_failed)?;
         let store = crate::objectstore::ObjectStore::open(git_dir).map_err(stage_unpack_failed)?;
         let resolve_from_store = |oid: &str| store.resolve_for_receive(oid, false).ok().flatten();
-        let decoded = ingest::disk::decode(
+        let format = store.format();
+        let decoded = ingest::disk::decode_with_format(
             quarantine.dir(),
             ingest::DecodeLimits {
                 max_objects: MAX_PUSH_OBJECTS,
                 max_object_bytes: MAX_INFLATED_PUSH_BYTES,
             },
             &resolve_from_store,
+            format,
         )
         .map_err(stage_unpack_failed)?;
 
         for obj in decoded.objects() {
             if obj.kind != Kind::Blob {
                 let content = decoded.read(obj).map_err(stage_unpack_failed)?;
-                well_formed(obj, &content).map_err(StageError::UnpackFailed)?;
+                well_formed(obj, &content, format).map_err(StageError::UnpackFailed)?;
             }
         }
         let tips = updates.iter().filter(|u| !u.is_delete()).map(|u| {
             let expected = u.refname.starts_with("refs/heads/").then_some(Kind::Commit);
             (u.new.as_str(), expected)
         });
-        connectivity::walk(tips, |oid| {
-            if let Some(object) = decoded.get(oid) {
-                let content = if object.kind == Kind::Blob {
-                    Vec::new()
+        connectivity::walk_with_format(
+            tips,
+            |oid| {
+                if let Some(object) = decoded.get(oid) {
+                    let content = if object.kind == Kind::Blob {
+                        Vec::new()
+                    } else {
+                        decoded.read(object)?
+                    };
+                    Ok(Some((object.kind, content)))
                 } else {
-                    decoded.read(object)?
-                };
-                Ok(Some((object.kind, content)))
-            } else {
-                Ok(store.resolve_for_receive(oid, true).ok().flatten())
-            }
-        })
+                    Ok(store.resolve_for_receive(oid, true).ok().flatten())
+                }
+            },
+            format,
+        )
         .map_err(|e| match e {
             ReceiveError::NotConnected { tip, missing } => {
                 StageError::NotConnected { tip, missing }
@@ -540,15 +579,19 @@ fn stage_unpack_failed<E: std::fmt::Display>(e: E) -> StageError {
     StageError::UnpackFailed(e.to_string())
 }
 
-fn well_formed(obj: &ingest::disk::Object, content: &[u8]) -> Result<(), String> {
+fn well_formed(
+    obj: &ingest::disk::Object,
+    content: &[u8],
+    format: ObjectFormat,
+) -> Result<(), String> {
     match obj.kind {
-        Kind::Commit => commit::refs(content)
+        Kind::Commit => commit::refs_with_format(content, format)
             .map(|_| ())
             .map_err(|e| format!("commit {}: {}", obj.oid, e)),
-        Kind::Tree => tree::entries(content)
+        Kind::Tree => tree::entries_with_format(content, format)
             .map(|_| ())
             .map_err(|e| format!("tree {}: {}", obj.oid, e)),
-        Kind::Tag => tag::refs(content)
+        Kind::Tag => tag::refs_with_format(content, format)
             .map(|_| ())
             .map_err(|e| format!("tag {}: {}", obj.oid, e)),
         Kind::Blob => Ok(()),
@@ -691,8 +734,16 @@ fn append_unpack_failure(out: &mut Vec<u8>, updates: &[commands::RefUpdate], msg
 /// commands.rs's own doc comment). A lone flush-pkt (or clean EOF before
 /// any bytes) is a legitimate empty request, same convention as G2's
 /// server/session.rs::read_command_request.
+#[cfg(test)]
 fn read_command_list<R: Read>(
     input: &mut R,
+) -> Result<(Vec<commands::RefUpdate>, String), ReceiveError> {
+    read_command_list_with_format(input, ObjectFormat::Sha1)
+}
+
+fn read_command_list_with_format<R: Read>(
+    input: &mut R,
+    format: ObjectFormat,
 ) -> Result<(Vec<commands::RefUpdate>, String), ReceiveError> {
     let mut raw_lines: Vec<Vec<u8>> = Vec::new();
     let mut command_bytes = 0;
@@ -718,7 +769,7 @@ fn read_command_list<R: Read>(
             }
         }
     }
-    commands::parse(&raw_lines)
+    commands::parse_with_format(&raw_lines, format)
 }
 
 // Preserve each byte on disk while the framing scan finds the end of the
@@ -752,7 +803,7 @@ impl Read for TeeReader<'_> {
 /// the client keeps its write side open while it waits for our
 /// response, so a read-to-EOF would hang forever. Instead this performs
 /// its own lightweight structural walk of the pack (header -> N entries
-/// -> 20-byte trailer, mirroring `ingest::decode_entry_header` /
+/// -> format-sized trailer, mirroring `ingest::decode_entry_header` /
 /// `decode_ofs_delta_offset`'s bit layouts, cited there from
 /// gitformat-pack.adoc) purely to find the boundary, stopping the moment
 /// the declared entry count and trailer have been consumed - never
@@ -771,7 +822,11 @@ impl Read for TeeReader<'_> {
 /// (which describes the on-disk bytes, not how a streaming reader should
 /// consume them from a live, non-seekable source) - not found under
 /// Documentation/, logged in NOTES.md.
-fn stage_pack(input: &mut dyn Read, captured: &mut std::fs::File) -> Result<(), ReceiveError> {
+fn stage_pack(
+    input: &mut dyn Read,
+    captured: &mut std::fs::File,
+    format: ObjectFormat,
+) -> Result<(), ReceiveError> {
     let tee = TeeReader {
         inner: input,
         captured,
@@ -800,14 +855,17 @@ fn stage_pack(input: &mut dyn Read, captured: &mut std::fs::File) -> Result<(), 
     let mut remaining = MAX_INFLATED_PUSH_BYTES;
     for _ in 0..entry_count {
         let entry_budget = remaining.min(ingest::MAX_DECOMPRESSED_SIZE);
-        remaining -= skip_one_entry(&mut reader, entry_budget)?;
+        remaining -= skip_one_entry(&mut reader, entry_budget, format)?;
     }
 
-    let mut trailer = [0u8; 20];
+    let mut trailer = vec![0u8; format.byte_len()];
     reader.read_exact(&mut trailer).map_err(|e| {
         malformed(
             "pack trailer",
-            format!("truncated before the 20-byte trailer: {e}"),
+            format!(
+                "truncated before the {}-byte trailer: {e}",
+                format.byte_len()
+            ),
         )
     })?;
 
@@ -828,7 +886,11 @@ fn malformed(what: &'static str, detail: impl Into<String>) -> ReceiveError {
 /// gitformat-pack.adoc-cited there), reading byte-at-a-time from a
 /// stream instead of indexing a slice, since a live pipe has no
 /// look-ahead length to index into.
-fn skip_one_entry<R: BufRead>(reader: &mut R, entry_budget: usize) -> Result<usize, ReceiveError> {
+fn skip_one_entry<R: BufRead>(
+    reader: &mut R,
+    entry_budget: usize,
+    format: ObjectFormat,
+) -> Result<usize, ReceiveError> {
     const OBJ_COMMIT: u8 = 1;
     const OBJ_TREE: u8 = 2;
     const OBJ_BLOB: u8 = 3;
@@ -867,7 +929,7 @@ fn skip_one_entry<R: BufRead>(reader: &mut R, entry_budget: usize) -> Result<usi
             }
         }
         OBJ_REF_DELTA => {
-            let mut base_oid = [0u8; 20];
+            let mut base_oid = vec![0u8; format.byte_len()];
             reader
                 .read_exact(&mut base_oid)
                 .map_err(|e| malformed("ref-delta base", e.to_string()))?;
@@ -964,6 +1026,52 @@ mod tests {
         let mut input: &[u8] = &[];
         let (updates, _caps) = read_command_list(&mut input).unwrap();
         assert!(updates.is_empty());
+    }
+
+    #[test]
+    fn sha256_receive_rejects_wrong_capability_before_publication() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repo.path().join("config"),
+            "[core]\nrepositoryformatversion=1\n[extensions]\nobjectformat=sha256\n",
+        )
+        .unwrap();
+        let format = ObjectFormat::Sha256;
+        let advert = advertisement(repo.path()).unwrap();
+        let mut cursor = std::io::Cursor::new(advert);
+        let Some(PktLine::Data(bytes)) = pktline::read_pkt_line(&mut cursor).unwrap() else {
+            panic!("expected advertisement")
+        };
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.starts_with(format.zero_oid()));
+        assert!(text.contains("object-format=sha256"));
+        for caps in [
+            "report-status",
+            "report-status object-format=sha1",
+            "report-status object-format=sha256 object-format=sha256",
+        ] {
+            let line = format!(
+                "{} {} refs/heads/main\0{caps}\n",
+                format.zero_oid(),
+                "a".repeat(format.hex_len())
+            );
+            let mut request = pktline::encode_data(line.as_bytes());
+            request.extend_from_slice(&pktline::encode_flush());
+            let observed = std::cell::Cell::new(false);
+            let result = process_push(
+                repo.path(),
+                &mut request.as_slice(),
+                &ReceivePolicy::default(),
+                || panic!("admission must not run"),
+                |_, committed| {
+                    assert!(!committed);
+                    observed.set(true);
+                },
+            );
+            assert!(result.is_err());
+            assert!(observed.get());
+            assert!(!repo.path().join("refs/heads/main").exists());
+        }
     }
 
     #[test]

@@ -101,7 +101,11 @@ pub fn info_refs_response(git_dir: &Path, raw_query: Option<&str>) -> Response {
         // advertisement either way - noted here rather than silently
         // ignored, per this milestone's instruction to call out that
         // choice explicitly.
-        advertise::capability_advertisement()
+        let format = match rustgit::object_format::ObjectFormat::from_git_dir(git_dir) {
+            Ok(format) => format,
+            Err(e) => return server_error(e.to_string()),
+        };
+        advertise::capability_advertisement_with_format(format)
     } else {
         match receive::session::advertisement(git_dir) {
             Ok(bytes) => bytes,
@@ -249,7 +253,13 @@ pub fn receive_pack_response_with_admission(
         Err(response) => return response,
     };
 
-    receive_report(git_dir, &mut io::Cursor::new(body), policy, admit)
+    receive_report(
+        git_dir,
+        &mut io::Cursor::new(body),
+        policy,
+        admit,
+        |_, _| {},
+    )
 }
 
 struct BodyReader {
@@ -292,11 +302,34 @@ pub fn receive_pack_streaming_response(
     policy: &ReceivePolicy,
     admit: impl FnOnce() -> io::Result<PublicationAdmission>,
 ) -> Response {
+    receive_pack_streaming_response_observed(
+        git_dir,
+        headers,
+        body,
+        max_body_bytes,
+        policy,
+        admit,
+        |_, _| {},
+    )
+}
+
+/// Report completed receive transactions and attributable refusals to the caller.
+/// A no-op client advertisement does not constitute a push.
+pub fn receive_pack_streaming_response_observed(
+    git_dir: &Path,
+    headers: &HeaderMap,
+    body: Body,
+    max_body_bytes: usize,
+    policy: &ReceivePolicy,
+    admit: impl FnOnce() -> io::Result<PublicationAdmission>,
+    observe: impl FnOnce(&[receive::commands::RefUpdate], bool),
+) -> Response {
     if body
         .size_hint()
         .exact()
         .is_some_and(|size| size > max_body_bytes as u64)
     {
+        observe(&[], false);
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -310,9 +343,9 @@ pub fn receive_pack_streaming_response(
     };
     if gzip_encoded(headers) {
         let mut decoded = flate2::read::GzDecoder::new(input).take(MAX_DECOMPRESSED_BODY);
-        receive_report(git_dir, &mut decoded, policy, admit)
+        receive_report(git_dir, &mut decoded, policy, admit, observe)
     } else {
-        receive_report(git_dir, &mut input, policy, admit)
+        receive_report(git_dir, &mut input, policy, admit, observe)
     }
 }
 
@@ -321,9 +354,10 @@ fn receive_report(
     input: &mut dyn Read,
     policy: &ReceivePolicy,
     admit: impl FnOnce() -> io::Result<PublicationAdmission>,
+    observe: impl FnOnce(&[receive::commands::RefUpdate], bool),
 ) -> Response {
     let response_bytes =
-        match receive::session::handle_receive_reader(git_dir, input, policy, admit) {
+        match receive::session::handle_receive_reader(git_dir, input, policy, admit, observe) {
             Ok(bytes) => bytes,
             Err(e) => {
                 // Same transport-agnostic error-line convention as

@@ -9,11 +9,12 @@
 //! same shape and adds the write half (write-to-temp, rename into
 //! place) that rustgit never needed.
 
-use super::{is_lower_hex40, malformed, Kind, ObjectError};
+use super::{malformed, Kind, ObjectError};
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use rustgit::pack::pack::{compute_oid, OBJ_BLOB, OBJ_COMMIT, OBJ_TAG, OBJ_TREE};
+use rustgit::object_format::ObjectFormat;
+use rustgit::pack::pack::{compute_oid_with_format, OBJ_BLOB, OBJ_COMMIT, OBJ_TAG, OBJ_TREE};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -51,10 +52,21 @@ pub(crate) fn read_with_options(
     discard_blob: bool,
     max_size: usize,
 ) -> Result<Option<(Kind, Vec<u8>)>, ObjectError> {
-    if !is_lower_hex40(oid) {
+    let format = ObjectFormat::from_git_dir(git_dir)?;
+    read_with_format(git_dir, oid, discard_blob, max_size, format)
+}
+
+pub(crate) fn read_with_format(
+    git_dir: &Path,
+    oid: &str,
+    discard_blob: bool,
+    max_size: usize,
+    format: ObjectFormat,
+) -> Result<Option<(Kind, Vec<u8>)>, ObjectError> {
+    if !format.valid_oid(oid) {
         return Err(malformed(
             "oid",
-            format!("not 40 lowercase hex chars: {:?}", oid),
+            format!("invalid {} oid: {oid:?}", format.name()),
         ));
     }
     let path = object_path(git_dir, oid);
@@ -113,11 +125,16 @@ pub(crate) fn read_with_options(
         ));
     }
     let mut reader = decoder.take((declared_size as u64).saturating_add(1));
+    let mut hash = super::HashWriter(format.hasher());
+    hash.0.update(&raw_header);
     let mut content = Vec::new();
     let inflated = if discard_blob && kind == Kind::Blob {
-        io::copy(&mut reader, &mut io::sink())
+        io::copy(&mut reader, &mut hash)
     } else {
-        reader.read_to_end(&mut content).map(|count| count as u64)
+        reader.read_to_end(&mut content).map(|count| {
+            hash.0.update(&content);
+            count as u64
+        })
     }
     .map_err(|e| malformed("zlib stream", e.to_string()))?;
     if inflated != declared_size as u64 {
@@ -129,13 +146,20 @@ pub(crate) fn read_with_options(
         ));
     }
 
+    if super::hash_hex(&hash.0.finalize()) != oid {
+        return Err(malformed(
+            "loose object",
+            format!("object content does not match {oid}"),
+        ));
+    }
     Ok(Some((kind, content)))
 }
 
 /// Writes content as a loose object, returning its oid. Write-to-temp then
 /// rename into place; an object file is never observable half-written.
 pub fn write(git_dir: &Path, kind: Kind, content: &[u8]) -> Result<String, ObjectError> {
-    let oid = compute_oid(kind_to_obj_code(kind), content);
+    let format = ObjectFormat::from_git_dir(git_dir)?;
+    let oid = compute_oid_with_format(kind_to_obj_code(kind), content, format);
     let path = object_path(git_dir, &oid);
 
     // Objects are content-addressed and immutable: if this oid's file
@@ -189,7 +213,8 @@ pub fn write(git_dir: &Path, kind: Kind, content: &[u8]) -> Result<String, Objec
 /// not protect against a same-user process racing path replacement.
 #[cfg(unix)]
 pub fn write_private(git_dir: &Path, kind: Kind, content: &[u8]) -> Result<String, ObjectError> {
-    let oid = compute_oid(kind_to_obj_code(kind), content);
+    let format = ObjectFormat::from_git_dir(git_dir)?;
+    let oid = compute_oid_with_format(kind_to_obj_code(kind), content, format);
     let objects_dir = git_dir.join("objects");
     ensure_private_objects_dir(git_dir)?;
     let fanout = objects_dir.join(&oid[..2]);
@@ -251,10 +276,11 @@ pub fn write_private(git_dir: &Path, kind: Kind, content: &[u8]) -> Result<Strin
 /// This is intended for gix replay output under a managed private root.
 #[cfg(unix)]
 pub fn secure_private_fanout(git_dir: &Path, oid: &str) -> Result<(), ObjectError> {
-    if !is_lower_hex40(oid) {
+    let format = ObjectFormat::from_git_dir(git_dir)?;
+    if !format.valid_oid(oid) {
         return Err(malformed(
             "oid",
-            format!("not 40 lowercase hex chars: {oid:?}"),
+            format!("invalid {} oid: {oid:?}", format.name()),
         ));
     }
     ensure_private_objects_dir(git_dir)?;
@@ -401,7 +427,12 @@ fn validate_existing_object(
             "existing object kind or bytes differ from the requested object",
         ));
     }
-    if compute_oid(kind_to_obj_code(kind), &content) != oid {
+    if compute_oid_with_format(
+        kind_to_obj_code(kind),
+        &content,
+        ObjectFormat::from_git_dir(git_dir)?,
+    ) != oid
+    {
         return Err(malformed(
             "loose object path",
             format!("existing object at {path:?} does not match its oid"),
@@ -442,6 +473,7 @@ pub fn secure_private_fanout(_git_dir: &Path, _oid: &str) -> Result<(), ObjectEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustgit::pack::pack::compute_oid;
     #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 

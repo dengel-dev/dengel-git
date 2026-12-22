@@ -10,7 +10,7 @@
 //! so unlike commit::refs this parser requires "object" and "type" to be
 //! exactly the first two lines rather than scanning defensively.
 
-use super::{parse_oid_line, Kind, ObjectError};
+use super::{parse_oid_line_with_format, Kind, ObjectError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagRefs {
@@ -20,15 +20,24 @@ pub struct TagRefs {
 
 /// Extracts the target from tag content (object body, no loose header).
 pub fn refs(content: &[u8]) -> Result<TagRefs, ObjectError> {
+    refs_with_format(content, rustgit::object_format::ObjectFormat::Sha1)
+}
+
+pub fn refs_with_format(
+    content: &[u8],
+    format: rustgit::object_format::ObjectFormat,
+) -> Result<TagRefs, ObjectError> {
     let mut lines = content.split(|&b| b == b'\n');
 
     let first = lines.next().unwrap_or(&[]);
-    let object = parse_oid_line(first, b"object ").ok_or_else(|| ObjectError::Malformed {
-        what: "tag",
-        detail: format!(
-            "first header line is not a valid object line: {:?}",
-            String::from_utf8_lossy(first)
-        ),
+    let object = parse_oid_line_with_format(first, b"object ", format).ok_or_else(|| {
+        ObjectError::Malformed {
+            what: "tag",
+            detail: format!(
+                "first header line is not a valid object line: {:?}",
+                String::from_utf8_lossy(first)
+            ),
+        }
     })?;
 
     let second = lines.next().unwrap_or(&[]);

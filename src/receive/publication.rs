@@ -2,9 +2,12 @@
 
 use super::{commands::RefUpdate, quarantine};
 use crate::objectstore::ObjectStore;
-use crate::refvalidate::{valid_oid, valid_wire_refname};
+use crate::refvalidate::{valid_oid_with_format, valid_wire_refname};
+use rustgit::object_format::ObjectFormat;
 use rustgit::refs::lock::RefLock;
-use rustgit::refs::loose::{format_ref_content, read_loose_ref, LooseRefValue, ZERO_OID};
+#[cfg(test)]
+use rustgit::refs::loose::ZERO_OID;
+use rustgit::refs::loose::{format_ref_content, read_loose_ref, LooseRefValue};
 use rustgit::refs::packed::{format_packed_refs, read_packed_refs};
 use rustgit::refs::transaction::TransactionError;
 use serde::{Deserialize, Serialize};
@@ -116,16 +119,18 @@ fn remove_if_exists(path: &Path) -> io::Result<()> {
 }
 
 fn current_refs(repo: &Path, updates: &[RefUpdate]) -> io::Result<Vec<String>> {
+    let format = ObjectFormat::from_git_dir(repo)?;
     let packed = read_packed_refs(repo)?;
     updates
         .iter()
         .map(|update| match read_loose_ref(repo, &update.refname)? {
-            Some(LooseRefValue::Oid(oid)) => Ok(oid),
+            Some(LooseRefValue::Oid(oid)) if valid_oid_with_format(&oid, format) => Ok(oid),
+            Some(LooseRefValue::Oid(_)) => Err(invalid("invalid loose ref object ID")),
             Some(LooseRefValue::Symref(_)) => Err(invalid("symbolic ref is not a push target")),
             None => Ok(packed
                 .entries
                 .get(&update.refname)
-                .map_or_else(|| ZERO_OID.to_owned(), |entry| entry.oid.clone())),
+                .map_or_else(|| format.zero_oid().to_owned(), |entry| entry.oid.clone())),
         })
         .collect()
 }
@@ -135,8 +140,18 @@ fn ref_lock(repo: &Path, name: &str) -> PathBuf {
 }
 
 pub(super) fn preflight(repo: &Path, updates: &[RefUpdate]) -> Result<(), TransactionError> {
+    let format = ObjectFormat::from_git_dir(repo)?;
     let mut seen = HashSet::new();
     for update in updates {
+        if !valid_wire_refname(&update.refname)
+            || !valid_oid_with_format(&update.old, format)
+            || !valid_oid_with_format(&update.new, format)
+        {
+            return Err(TransactionError::InvalidOperation {
+                refname: update.refname.clone(),
+                reason: "invalid ref or object ID for repository format".into(),
+            });
+        }
         let name = &update.refname;
         if !seen.insert(name.as_str()) {
             return Err(TransactionError::RepeatedRef {
@@ -189,6 +204,7 @@ fn check_expected_refs(repo: &Path, updates: &[RefUpdate]) -> Result<(), Transac
 /// Compute the exact storage delta for the ref batch. Deletes may free
 /// loose ref bytes and rewrite the packed-refs file.
 pub(super) fn ref_bytes(repo: &Path, updates: &[RefUpdate]) -> io::Result<(u64, u64)> {
+    let format = ObjectFormat::from_git_dir(repo)?;
     let file_bytes = |path: &Path| match fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => Ok(metadata.len()),
         Ok(_) => Err(invalid("ref path is not a file")),
@@ -200,8 +216,8 @@ pub(super) fn ref_bytes(repo: &Path, updates: &[RefUpdate]) -> io::Result<(u64, 
     for update in updates {
         prior += file_bytes(&repo.join(&update.refname))?;
         if !update.is_delete() {
-            // The ref backend writes the 40-digit OID followed by LF.
-            next += 41;
+            // The ref backend writes the full OID followed by LF.
+            next += format.hex_len() as u64 + 1;
         }
     }
     if updates.iter().any(RefUpdate::is_delete) {
@@ -270,6 +286,7 @@ pub(super) fn record(
 /// index/loose lookup under the write lock confirms each exact tip is still
 /// present without the legacy transaction's full-pack object lookup.
 pub(super) fn apply(repo: &Path, updates: &[RefUpdate]) -> Result<(), TransactionError> {
+    preflight(repo, updates)?;
     let acquire = |name: &str| {
         RefLock::acquire(&repo.join(name)).map_err(|source| TransactionError::LockFailed {
             refname: name.to_owned(),
@@ -359,12 +376,15 @@ pub(super) fn recover(repo: &Path) -> io::Result<bool> {
         Err(error) => return Err(error),
     };
     let intent: Intent = serde_json::from_reader(file)?;
+    let format = ObjectFormat::from_git_dir(repo)?;
     if intent.updates.iter().any(|update| {
-        !valid_wire_refname(&update.refname) || !valid_oid(&update.old) || !valid_oid(&update.new)
+        !valid_wire_refname(&update.refname)
+            || !valid_oid_with_format(&update.old, format)
+            || !valid_oid_with_format(&update.new, format)
     }) || intent
         .new_pack
         .as_ref()
-        .is_some_and(|owner| !valid_oid(&owner.id))
+        .is_some_and(|owner| !valid_oid_with_format(&owner.id, format))
     {
         return Err(invalid("invalid pending Git publication"));
     }
@@ -452,29 +472,46 @@ mod tests {
 
     #[test]
     fn quota_projection_matches_combined_loose_and_packed_ref_writes() {
-        let repo = bare();
-        let repo = repo.path();
-        let oid = loose::write(repo, Kind::Blob, b"existing object").unwrap();
-        let name = "refs/tags/replaced";
-        fs::write(repo.join(name), format!("{oid}\n")).unwrap();
-        // Stock Git normally emits a header, but the backend also reads
-        // older headerless files and adds a header when it rewrites them.
-        fs::write(repo.join("packed-refs"), format!("{oid} {name}\n")).unwrap();
-        let updates = [
-            RefUpdate {
-                old: oid.clone(),
-                new: ZERO_OID.to_owned(),
-                refname: name.to_owned(),
-            },
-            create("new", &oid),
-        ];
-        let before = crate::receive::session::stored_bytes(repo).unwrap();
-        let (old_refs, new_refs) = ref_bytes(repo, &updates).unwrap();
-        apply(repo, &updates).unwrap();
-        assert_eq!(
-            before - old_refs + new_refs,
-            crate::receive::session::stored_bytes(repo).unwrap()
-        );
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let repo = bare();
+            let repo = repo.path();
+            if format == ObjectFormat::Sha256 {
+                fs::write(
+                    repo.join("config"),
+                    "[core]\nrepositoryformatversion=1\n[extensions]\nobjectformat=sha256\n",
+                )
+                .unwrap();
+            }
+            let oid = loose::write(repo, Kind::Blob, b"existing object").unwrap();
+            let name = "refs/tags/replaced";
+            fs::write(repo.join(name), format!("{oid}\n")).unwrap();
+            // Stock Git normally emits a header, but the backend also reads
+            // older headerless files and adds a header when it rewrites them.
+            fs::write(repo.join("packed-refs"), format!("{oid} {name}\n")).unwrap();
+            let updates = [
+                RefUpdate {
+                    old: oid.clone(),
+                    new: format.zero_oid().to_owned(),
+                    refname: name.to_owned(),
+                },
+                RefUpdate {
+                    old: format.zero_oid().to_owned(),
+                    new: oid.clone(),
+                    refname: "refs/tags/new".to_owned(),
+                },
+            ];
+            let before = crate::receive::session::stored_bytes(repo).unwrap();
+            let (old_refs, new_refs) = ref_bytes(repo, &updates).unwrap();
+            apply(repo, &updates).unwrap();
+            assert_eq!(
+                before - old_refs + new_refs,
+                crate::receive::session::stored_bytes(repo).unwrap()
+            );
+            assert_eq!(
+                fs::metadata(repo.join("refs/tags/new")).unwrap().len(),
+                format.hex_len() as u64 + 1
+            );
+        }
     }
 
     #[test]
@@ -624,5 +661,40 @@ mod tests {
             current_refs(repo, &[update]).unwrap(),
             vec![ZERO_OID.to_owned()]
         );
+    }
+    #[test]
+    fn sha256_recovery_rejects_mixed_ids_and_rolls_back_uncommitted_intent() {
+        let temp = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args([
+                "-c",
+                "init.defaultRefFormat=files",
+                "-c",
+                "init.defaultRefStorageFormat=files",
+                "init",
+                "--bare",
+                "--object-format=sha256",
+            ])
+            .arg(temp.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let repo = temp.path();
+        let mut update = RefUpdate {
+            old: ObjectFormat::Sha256.zero_oid().into(),
+            new: "a".repeat(40),
+            refname: "refs/tags/new".into(),
+        };
+        assert!(preflight(repo, std::slice::from_ref(&update)).is_err());
+        record(repo, None, std::slice::from_ref(&update), None).unwrap();
+        assert!(recover(repo).is_err());
+        assert!(repo.join(INTENT).exists());
+        fs::remove_file(repo.join(INTENT)).unwrap();
+        update.new = "a".repeat(64);
+        preflight(repo, std::slice::from_ref(&update)).unwrap();
+        record(repo, None, std::slice::from_ref(&update), None).unwrap();
+        assert!(!recover(repo).unwrap());
+        assert!(!repo.join(INTENT).exists());
+        assert!(!repo.join(&update.refname).exists());
     }
 }

@@ -37,7 +37,7 @@
 //! skip. Not found spelled out under Documentation/; ordinary git
 //! ecosystem knowledge. See NOTES.md.
 
-use super::{parse_oid_line, ObjectError};
+use super::{parse_oid_line_with_format, ObjectError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitRefs {
@@ -48,15 +48,24 @@ pub struct CommitRefs {
 /// Extracts tree and parent oids from commit content (object body, no
 /// loose header).
 pub fn refs(content: &[u8]) -> Result<CommitRefs, ObjectError> {
+    refs_with_format(content, rustgit::object_format::ObjectFormat::Sha1)
+}
+
+pub fn refs_with_format(
+    content: &[u8],
+    format: rustgit::object_format::ObjectFormat,
+) -> Result<CommitRefs, ObjectError> {
     let mut lines = content.split(|&b| b == b'\n');
 
     let first = lines.next().unwrap_or(&[]);
-    let tree = parse_oid_line(first, b"tree ").ok_or_else(|| ObjectError::Malformed {
-        what: "commit",
-        detail: format!(
-            "first header line is not a valid tree line: {:?}",
-            String::from_utf8_lossy(first)
-        ),
+    let tree = parse_oid_line_with_format(first, b"tree ", format).ok_or_else(|| {
+        ObjectError::Malformed {
+            what: "commit",
+            detail: format!(
+                "first header line is not a valid tree line: {:?}",
+                String::from_utf8_lossy(first)
+            ),
+        }
     })?;
 
     let mut parents = Vec::new();
@@ -66,7 +75,9 @@ pub fn refs(content: &[u8]) -> Result<CommitRefs, ObjectError> {
             // (and anything else after it) is never inspected.
             break;
         }
-        if let Some(oid) = parse_oid_line(line, b"parent ") {
+        if line.starts_with(b"parent ") {
+            let oid = parse_oid_line_with_format(line, b"parent ", format)
+                .ok_or_else(|| super::malformed("commit", "invalid parent oid"))?;
             parents.push(oid);
         }
     }

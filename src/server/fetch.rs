@@ -355,6 +355,18 @@ pub fn respond(git_dir: &Path, args: &[String]) -> Result<Vec<u8>, ServeError> {
     // before the have-side acknowledgments work below runs at all, not
     // interleaved with it.
     let store = ObjectStore::open(git_dir)?;
+    if req
+        .wants
+        .iter()
+        .chain(&req.haves)
+        .chain(&req.shallow)
+        .any(|oid| !store.format().valid_oid(oid))
+    {
+        return Err(ServeError::Malformed {
+            what: "fetch object id",
+            detail: "invalid object id for repository format".to_string(),
+        });
+    }
     for oid in &req.wants {
         if !matches!(store.resolve(oid), Ok(Some(_))) {
             return Err(ServeError::UnknownWant { oid: oid.clone() });
@@ -473,9 +485,9 @@ pub fn respond(git_dir: &Path, args: &[String]) -> Result<Vec<u8>, ServeError> {
             .sum::<usize>()
             <= MAX_DELTA_SEARCH_BYTES;
     let written = if try_deltas {
-        writer::write_pack_with_deltas(&write_objects)
+        writer::write_pack_with_deltas_with_format(&write_objects, store.format())
     } else {
-        writer::write_pack(&write_objects)
+        writer::write_pack_with_format(&write_objects, store.format())
     };
 
     out.extend_from_slice(&pktline::encode_data(b"packfile\n"));

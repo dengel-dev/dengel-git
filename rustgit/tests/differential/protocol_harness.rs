@@ -9,18 +9,13 @@ use std::process::Command;
 
 /// Ground truth ref list for P1's ls-refs oracle comparison.
 ///
-/// `--include-root-refs` (confirmed via git-for-each-ref.adoc-adjacent
-/// behaviour, checked empirically: it adds HEAD to the listing) is
-/// used only for the empty-prefix ("all refs") case, matching ls-refs'
-/// own behaviour of including HEAD when no ref-prefix filter narrows
-/// the result. For a non-empty prefix list, plain `for-each-ref
-/// <pattern>...` is the correct oracle: HEAD is a bare name, not
-/// under refs/, so it naturally won't match a "refs/..." prefix -
-/// same semantics ls-refs itself has (a ref-prefix filters by refname
-/// prefix, and "HEAD" never starts with "refs/").
+/// New Git versions can include root refs directly. Older versions list
+/// refs/ with for-each-ref and resolve HEAD separately. An unborn HEAD has no
+/// object ID and is therefore omitted, just as in the wire response.
 pub fn oracle_refs(repo: &Path, prefixes: &[&str]) -> BTreeSet<(String, String)> {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo)
+        .env("LC_ALL", "C")
         .arg("for-each-ref")
         .arg("--format=%(objectname) %(refname)");
     if prefixes.is_empty() {
@@ -30,13 +25,40 @@ pub fn oracle_refs(repo: &Path, prefixes: &[&str]) -> BTreeSet<(String, String)>
             cmd.arg(p);
         }
     }
-    let output = cmd.output().expect("failed to run git for-each-ref");
+    let mut output = cmd.output().expect("failed to run git for-each-ref");
+    let unsupported = !output.status.success()
+        && String::from_utf8_lossy(&output.stderr).contains("unknown option `include-root-refs'");
+    let mut refs = BTreeSet::new();
+    if prefixes.is_empty() && unsupported {
+        output = Command::new("git")
+            .current_dir(repo)
+            .args(["for-each-ref", "--format=%(objectname) %(refname)"])
+            .output()
+            .expect("failed to run legacy git for-each-ref");
+        let head = Command::new("git")
+            .current_dir(repo)
+            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+            .output()
+            .expect("failed to resolve HEAD");
+        if head.status.success() {
+            refs.insert((
+                String::from_utf8(head.stdout)
+                    .expect("invalid HEAD oid")
+                    .trim()
+                    .to_owned(),
+                "HEAD".to_owned(),
+            ));
+        } else {
+            assert_eq!(head.status.code(), Some(1), "git rev-parse HEAD failed");
+        }
+    }
     assert!(
         output.status.success(),
         "git for-each-ref failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    parse_oid_refname_lines(&output.stdout)
+    refs.extend(parse_oid_refname_lines(&output.stdout));
+    refs
 }
 
 /// P2 oracle: the ground-truth minimal object set for a fetch of

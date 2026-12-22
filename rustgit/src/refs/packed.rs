@@ -18,6 +18,7 @@
 //! specific byte above was independently re-confirmed against this
 //! checkout's real git, not trusted from memory.
 
+use crate::object_format::ObjectFormat;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -81,9 +82,32 @@ pub fn format_packed_refs(refs: &PackedRefs) -> String {
 }
 
 pub fn read_packed_refs(git_dir: &Path) -> std::io::Result<PackedRefs> {
+    let format = ObjectFormat::from_git_dir(git_dir)?;
+    read_packed_refs_with_format(git_dir, format)
+}
+
+pub fn read_packed_refs_with_format(
+    git_dir: &Path,
+    format: ObjectFormat,
+) -> std::io::Result<PackedRefs> {
     let path = git_dir.join("packed-refs");
     match std::fs::read_to_string(&path) {
-        Ok(content) => Ok(parse_packed_refs(&content)),
+        Ok(content) => {
+            let refs = parse_packed_refs(&content);
+            if refs.entries.values().any(|entry| {
+                !format.valid_oid(&entry.oid)
+                    || entry
+                        .peeled
+                        .as_ref()
+                        .is_some_and(|oid| !format.valid_oid(oid))
+            }) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "packed ref object ID does not match repository format",
+                ));
+            }
+            Ok(refs)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PackedRefs::default()),
         Err(e) => Err(e),
     }

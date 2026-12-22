@@ -41,6 +41,7 @@
 use super::ServeError;
 use crate::object::{self, commit, tag, tree, Kind};
 use crate::objectstore::ObjectStore;
+use rustgit::object_format::ObjectFormat;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
@@ -94,7 +95,7 @@ pub fn closure(
             continue;
         }
         let (kind, content) = resolve_object(&store, &oid)?;
-        enqueue_children(kind, &content, &mut queue)?;
+        enqueue_children(kind, &content, &mut queue, store.format())?;
         out.push((object::kind_to_objcode(kind), content));
     }
 
@@ -217,7 +218,7 @@ pub fn closure_with_filter(
             continue;
         }
         let (kind, content) = resolve_object(&store, &oid)?;
-        enqueue_children(kind, &content, &mut queue)?;
+        enqueue_children(kind, &content, &mut queue, store.format())?;
         if kind == Kind::Blob
             && filter.omits(content.len() as u64)
             && !explicit_wants.contains(oid.as_str())
@@ -246,16 +247,18 @@ pub fn closure_with_filter(
 /// specifically, while still sharing this exact edge list - and exact
 /// ordering - with the plain `enqueue_children` wrapper `closure` and
 /// `reachable_closure` use.
-fn child_oids(kind: Kind, content: &[u8]) -> Result<Vec<String>, ServeError> {
+fn child_oids(kind: Kind, content: &[u8], format: ObjectFormat) -> Result<Vec<String>, ServeError> {
     let mut out = Vec::new();
     match kind {
         Kind::Commit => {
-            let refs = commit::refs(content).map_err(malformed_in_store("commit"))?;
+            let refs =
+                commit::refs_with_format(content, format).map_err(malformed_in_store("commit"))?;
             out.push(refs.tree);
             out.extend(refs.parents);
         }
         Kind::Tree => {
-            let entries = tree::entries(content).map_err(malformed_in_store("tree"))?;
+            let entries =
+                tree::entries_with_format(content, format).map_err(malformed_in_store("tree"))?;
             for entry in entries {
                 // Gitlink (submodule): the oid names a commit in a
                 // DIFFERENT repository - per this module's doc comment,
@@ -269,7 +272,7 @@ fn child_oids(kind: Kind, content: &[u8]) -> Result<Vec<String>, ServeError> {
             }
         }
         Kind::Tag => {
-            let refs = tag::refs(content).map_err(malformed_in_store("tag"))?;
+            let refs = tag::refs_with_format(content, format).map_err(malformed_in_store("tag"))?;
             out.push(refs.object);
         }
         Kind::Blob => {} // leaf: no further references
@@ -285,8 +288,9 @@ fn enqueue_children(
     kind: Kind,
     content: &[u8],
     queue: &mut VecDeque<String>,
+    format: ObjectFormat,
 ) -> Result<(), ServeError> {
-    queue.extend(child_oids(kind, content)?);
+    queue.extend(child_oids(kind, content, format)?);
     Ok(())
 }
 
@@ -339,7 +343,7 @@ fn reachable_closure(
                 });
             }
         };
-        enqueue_children(kind, &content, &mut queue)?;
+        enqueue_children(kind, &content, &mut queue, store.format())?;
     }
 
     Ok(visited)
@@ -411,14 +415,15 @@ fn have_known_objects(
         };
         match kind {
             Kind::Commit => {
-                let refs = commit::refs(&content).map_err(malformed_in_store("commit"))?;
+                let refs = commit::refs_with_format(&content, store.format())
+                    .map_err(malformed_in_store("commit"))?;
                 // Tree only - NEVER parents (see this function's doc
                 // comment: that is the entire point of this function
                 // existing separately from `reachable_closure`).
                 queue.push_back(refs.tree);
             }
             Kind::Tree | Kind::Tag | Kind::Blob => {
-                queue.extend(child_oids(kind, &content)?);
+                queue.extend(child_oids(kind, &content, store.format())?);
             }
         }
     }
@@ -513,7 +518,8 @@ pub fn closure_with_depth(
 
         if kind == Kind::Commit {
             let d = incoming_depth.unwrap_or(1);
-            let refs = commit::refs(&content).map_err(malformed_in_store("commit"))?;
+            let refs = commit::refs_with_format(&content, store.format())
+                .map_err(malformed_in_store("commit"))?;
             commit_depth.insert(oid.clone(), d);
             commit_parents.insert(oid.clone(), refs.parents.clone());
             queue.push_back((refs.tree, None));
@@ -538,7 +544,7 @@ pub fn closure_with_depth(
             // `have_known_objects`), so it is always safe to stop
             // walking right here.
         } else {
-            for child in child_oids(kind, &content)? {
+            for child in child_oids(kind, &content, store.format())? {
                 queue.push_back((child, None));
             }
             out.push((object::kind_to_objcode(kind), content));
